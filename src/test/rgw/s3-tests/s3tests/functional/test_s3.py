@@ -2422,6 +2422,39 @@ def test_post_object_anonymous_request():
     body = _get_body(response)
     assert body == 'bar'
 
+@pytest.mark.fails_on_rgw
+def test_post_object_boundary_inside_file_data():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(ACL='public-read-write', Bucket=bucket_name)
+    url = _get_post_url(bucket_name)
+
+    # A part ends only at a delimiter line: CRLF, "--" and the boundary at
+    # the start of a line (RFC 2046 section 5.1.1). The same text inside a
+    # line is file data.
+    boundary = 'b0undary5f3c9a7e2d14'
+    data = ('abc--' + boundary + '--def\r\n'
+            'ghi --' + boundary + '\r\n'
+            'jkl --' + boundary + ' mno\r\n').encode('utf-8') + b'x' * 100
+
+    # What separates a header's parameters.
+    sep = chr(59) + ' '
+    body = b''
+    for name, value in (('key', 'foo.txt'), ('acl', 'public-read'), ('Content-Type', 'text/plain')):
+        body += ('--' + boundary + '\r\n'
+                 'Content-Disposition: form-data' + sep + 'name="' + name + '"\r\n\r\n' +
+                 value + '\r\n').encode('utf-8')
+    body += ('--' + boundary + '\r\n'
+             'Content-Disposition: form-data' + sep + 'name="file"' + sep + 'filename="foo.txt"\r\n'
+             'Content-Type: text/plain\r\n\r\n').encode('utf-8')
+    body += data + ('\r\n--' + boundary + '--\r\n').encode('utf-8')
+
+    r = requests.post(url, data=body, verify=get_config_ssl_verify(),
+                      headers={'Content-Type': 'multipart/form-data' + sep + 'boundary=' + boundary})
+    assert r.status_code == 204
+    response = client.get_object(Bucket=bucket_name, Key='foo.txt')
+    assert response['Body'].read() == data
+
 def test_post_object_authenticated_request():
     bucket_name = get_new_bucket()
     client = get_client()
