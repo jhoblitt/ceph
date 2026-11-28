@@ -26333,3 +26333,72 @@ def test_bucket_policy_deny_version_id():
         # removing v1.
         client.delete_bucket_policy(Bucket=bucket_name)
     assert _get_body(client.get_object(Bucket=bucket_name, Key='foo', VersionId=v1)) == 'one'
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+@pytest.mark.fails_on_aws # not run on AWS, whose answer for a completion is not established
+def test_bucket_policy_deny_complete_multipart_not_bucket_owner_full_control():
+    # The rule under test: a CompleteMultipartUpload is checked for
+    # s3:PutObject without the s3:x-amz-acl of the upload it completes, or of
+    # an x-amz-acl it sends, since it sets no ACL. A Deny of s3:PutObject
+    # unless x-amz-acl is bucket-owner-full-control then holds on the absent
+    # key and refuses every completion, leaving its upload in progress. A Deny
+    # of public-read refuses none. RGW holds a negated operator false on an
+    # absent key, and completes every upload.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+
+    def start(key, **acl):
+        # An upload of key begun with acl, holding one part, and the parts list
+        # that completes it.
+        upload_id = client.create_multipart_upload(Bucket=bucket_name, Key=key, **acl)['UploadId']
+        etag = client.upload_part(Bucket=bucket_name, Key=key, UploadId=upload_id, PartNumber=1, Body='asdf')['ETag']
+        return key, upload_id, {'Parts': [{'PartNumber': 1, 'ETag': etag}]}
+
+    def complete(upload, headers=None):
+        # Completes upload, sending headers with the completion.
+        key, upload_id, parts = upload
+        add_headers = (lambda **kwargs: kwargs['params']['headers'].update(headers or {}))
+        client.meta.events.register('before-call.s3.CompleteMultipartUpload', add_headers)
+        try:
+            client.complete_multipart_upload(Bucket=bucket_name, Key=key, UploadId=upload_id, MultipartUpload=parts)
+        finally:
+            client.meta.events.unregister('before-call.s3.CompleteMultipartUpload', add_headers)
+
+    def refused(upload, headers=None):
+        # Checks the completion is 403 AccessDenied and writes no object.
+        key = upload[0]
+        e = assert_raises(ClientError, complete, upload, headers)
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 403, key
+        assert error_code == 'AccessDenied', key
+        e = assert_raises(ClientError, client.head_object, Bucket=bucket_name, Key=key)
+        status, _ = _get_status_and_error_code(e.response)
+        assert status == 404, key
+
+    def deny(condition):
+        # Replaces the bucket's policy with one Deny of s3:PutObject under
+        # condition.
+        statement = Statement("s3:PutObject", resource, effect="Deny", condition=condition)
+        client.put_bucket_policy(Bucket=bucket_name, Policy=Policy().add_statement(statement).to_json())
+
+    uploads = [
+        start('owner-full-control', ACL='bucket-owner-full-control'),
+        start('public-read', ACL='public-read'),
+        start('no-acl'),
+    ]
+    deny({"StringNotEquals": {"s3:x-amz-acl": "bucket-owner-full-control"}})
+    for upload in uploads:
+        refused(upload)
+    refused(uploads[2], {'x-amz-acl': 'bucket-owner-full-control'})
+    response = client.list_multipart_uploads(Bucket=bucket_name)
+    assert sorted(u['UploadId'] for u in response.get('Uploads', [])) == sorted(u[1] for u in uploads)
+
+    deny({"StringEquals": {"s3:x-amz-acl": "public-read"}})
+    complete(uploads[0], {'x-amz-acl': 'public-read'})
+    for upload in uploads[1:]:
+        complete(upload)
+    for key, _, _ in uploads:
+        client.head_object(Bucket=bucket_name, Key=key)
