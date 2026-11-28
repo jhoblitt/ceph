@@ -26402,3 +26402,152 @@ def test_bucket_policy_deny_complete_multipart_not_bucket_owner_full_control():
         complete(upload)
     for key, _, _ in uploads:
         client.head_object(Bucket=bucket_name, Key=key)
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.tagging
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_deny_put_obj_request_tag_repeated_key():
+    # A Deny of s3:PutObject conditioned on a numeric tag refuses each write
+    # whatever order a tag header that names its key twice gives the values,
+    # as S3 refuses such a header. RGW takes it and evaluates the key's one
+    # value its build reads: Squid serves level=9&level=1, Tentacle
+    # level=1&level=9.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    client.put_object(Bucket=bucket_name, Key='source', Body='asdf')
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    client.put_bucket_policy(Bucket=bucket_name, Policy=json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource,
+             "Action": ["s3:GetObject", "s3:GetObjectTagging", "s3:PutObject", "s3:PutObjectTagging"]},
+            {"Effect": "Deny", "Principal": alt_principal, "Resource": resource, "Action": "s3:PutObject",
+             "Condition": {"NumericGreaterThan": {"s3:RequestObjectTag/level": "5"}}},
+        ]
+    }))
+    copy_source = {'Bucket': bucket_name, 'Key': 'source'}
+
+    def writes(tagging):
+        # The three writes that store a tag header, by the alt user: a copy
+        # stores it when it replaces its source's metadata and tags.
+        return {
+            'put_object': lambda key: alt_client.put_object(Bucket=bucket_name, Key=key, Body='asdf', Tagging=tagging),
+            'copy_object': lambda key: alt_client.copy_object(Bucket=bucket_name, Key=key, CopySource=copy_source,
+                                                              MetadataDirective='REPLACE', TaggingDirective='REPLACE',
+                                                              Tagging=tagging),
+            'create_multipart_upload': lambda key: alt_client.create_multipart_upload(Bucket=bucket_name, Key=key,
+                                                                                      Tagging=tagging),
+        }
+
+    def refused(tagging, want_status):
+        for name, write in writes(tagging).items():
+            key = 'refused-' + name
+            e = assert_raises(ClientError, write, key)
+            status, _ = _get_status_and_error_code(e.response)
+            assert status == want_status, (name, tagging)
+            e = assert_raises(ClientError, client.head_object, Bucket=bucket_name, Key=key)
+            status, _ = _get_status_and_error_code(e.response)
+            assert status == 404, (name, tagging)
+        assert 'Uploads' not in client.list_multipart_uploads(Bucket=bucket_name), tagging
+
+    for tagging in ['level=9&level=1', 'level=1&level=9', 'a=1&b=1&c=1&d=1&e=1&f=1&g=1&h=1&level=1&level=9']:
+        refused(tagging, 400)
+    refused('level=9', 403)
+    for name, write in writes('level=1').items():
+        response = write('served-' + name)
+        if name == 'create_multipart_upload':
+            client.abort_multipart_upload(Bucket=bucket_name, Key='served-' + name, UploadId=response['UploadId'])
+    response = alt_client.get_object_tagging(Bucket=bucket_name, Key='served-put_object')
+    assert response['TagSet'] == [{'Key': 'level', 'Value': '1'}]
+    # A copy that keeps its source's metadata and tags stores no tag header.
+    alt_client.copy_object(Bucket=bucket_name, Key='kept', CopySource=copy_source, Tagging='level=9&level=1')
+    assert alt_client.get_object_tagging(Bucket=bucket_name, Key='kept')['TagSet'] == []
+
+@pytest.mark.tagging
+@pytest.mark.fails_on_rgw
+def test_put_obj_tagging_repeated_key():
+    # A tag header that names a key twice, once decoded, is refused by each
+    # write that stores it, and keys that differ only in case are two keys, as
+    # S3's are case-sensitive. RGW stores the repeated key.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='source', Body='asdf')
+    copy_source = {'Bucket': bucket_name, 'Key': 'source'}
+
+    def writes(tagging):
+        return {
+            'put_object': lambda key: client.put_object(Bucket=bucket_name, Key=key, Body='asdf', Tagging=tagging),
+            'copy_object': lambda key: client.copy_object(Bucket=bucket_name, Key=key, CopySource=copy_source,
+                                                          MetadataDirective='REPLACE', TaggingDirective='REPLACE',
+                                                          Tagging=tagging),
+            'create_multipart_upload': lambda key: client.create_multipart_upload(Bucket=bucket_name, Key=key,
+                                                                                  Tagging=tagging),
+        }
+
+    for tagging in ['k=1&k=2', 'k=1&k=1', 'k=1&%6B=2']:
+        for name, write in writes(tagging).items():
+            key = 'refused-' + name
+            e = assert_raises(ClientError, write, key)
+            status, _ = _get_status_and_error_code(e.response)
+            assert status == 400, (name, tagging)
+            e = assert_raises(ClientError, client.head_object, Bucket=bucket_name, Key=key)
+            status, _ = _get_status_and_error_code(e.response)
+            assert status == 404, (name, tagging)
+        assert 'Uploads' not in client.list_multipart_uploads(Bucket=bucket_name), tagging
+    for name, write in writes('K=1&k=2').items():
+        response = write('served-' + name)
+        if name == 'create_multipart_upload':
+            client.abort_multipart_upload(Bucket=bucket_name, Key='served-' + name, UploadId=response['UploadId'])
+        else:
+            tagset = client.get_object_tagging(Bucket=bucket_name, Key='served-' + name)['TagSet']
+            assert sorted(tagset, key=lambda t: t['Key']) == [{'Key': 'K', 'Value': '1'}, {'Key': 'k', 'Value': '2'}], name
+
+@pytest.mark.tagging
+@pytest.mark.fails_on_rgw
+def test_put_obj_tagging_body_repeated_key():
+    # A PutObjectTagging body that names a key twice is refused with
+    # InvalidTag and leaves the object's tags as they were. RGW stores it.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='obj', Body='asdf')
+    client.put_object_tagging(Bucket=bucket_name, Key='obj', Tagging={'TagSet': [{'Key': 'project', 'Value': 'a'}]})
+    for tagset in [[{'Key': 'level', 'Value': '9'}, {'Key': 'level', 'Value': '1'}],
+                   [{'Key': 'level', 'Value': '1'}, {'Key': 'a', 'Value': '1'}, {'Key': 'level', 'Value': '9'}]]:
+        e = assert_raises(ClientError, client.put_object_tagging, Bucket=bucket_name, Key='obj',
+                          Tagging={'TagSet': tagset})
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 400
+        assert error_code == 'InvalidTag'
+        response = client.get_object_tagging(Bucket=bucket_name, Key='obj')
+        assert response['TagSet'] == [{'Key': 'project', 'Value': 'a'}]
+    client.put_object_tagging(Bucket=bucket_name, Key='obj',
+                              Tagging={'TagSet': [{'Key': 'Level', 'Value': '9'}, {'Key': 'level', 'Value': '1'}]})
+    tagset = client.get_object_tagging(Bucket=bucket_name, Key='obj')['TagSet']
+    assert sorted(tagset, key=lambda t: t['Key']) == [{'Key': 'Level', 'Value': '9'}, {'Key': 'level', 'Value': '1'}]
+
+@pytest.mark.tagging
+@pytest.mark.fails_on_rgw
+def test_put_bucket_tagging_repeated_key():
+    # A PutBucketTagging body that names a key twice is refused with
+    # InvalidTag and leaves the bucket's tags as they were: S3's keys must be
+    # unique within a tag set. RGW stores it.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_bucket_tagging(Bucket=bucket_name, Tagging={'TagSet': [{'Key': 'team', 'Value': 'red'}]})
+    for tagset in [[{'Key': 'team', 'Value': 'red'}, {'Key': 'team', 'Value': 'blue'}],
+                   [{'Key': 'team', 'Value': 'blue'}, {'Key': 'a', 'Value': '1'}, {'Key': 'team', 'Value': 'red'}]]:
+        e = assert_raises(ClientError, client.put_bucket_tagging, Bucket=bucket_name,
+                          Tagging={'TagSet': tagset})
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 400
+        assert error_code == 'InvalidTag'
+        response = client.get_bucket_tagging(Bucket=bucket_name)
+        assert response['TagSet'] == [{'Key': 'team', 'Value': 'red'}]
+    client.put_bucket_tagging(Bucket=bucket_name,
+                              Tagging={'TagSet': [{'Key': 'Team', 'Value': 'blue'}, {'Key': 'team', 'Value': 'red'}]})
+    tagset = client.get_bucket_tagging(Bucket=bucket_name)['TagSet']
+    assert sorted(tagset, key=lambda t: t['Key']) == [{'Key': 'Team', 'Value': 'blue'}, {'Key': 'team', 'Value': 'red'}]
