@@ -26698,3 +26698,32 @@ def test_object_copy_tagging_directive_allow_request_tag():
         e = assert_raises(ClientError, client.head_object, Bucket=bucket_name, Key='refused')
         status, _ = _get_status_and_error_code(e.response)
         assert status == 404, setting
+
+def test_options_asterisk_target():
+    # A request target of '*', which names no bucket, reaches the service
+    # handler, which serves no OPTIONS: the request is refused rather than
+    # answered as a preflight or a success. The Host header is an address
+    # literal, which names no bucket whatever rgw_dns_name holds, so the
+    # target alone decides the answer.
+    host = get_config_host()
+    sock = socket.create_connection((host, get_config_port()), timeout=10)
+    try:
+        if get_config_is_secure():
+            ctx = ssl.create_default_context()
+            if not get_config_ssl_verify():
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            sock = ctx.wrap_socket(sock, server_hostname=host)
+        sock.sendall(b'OPTIONS * HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n')
+        answer = b''
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            answer += data
+    finally:
+        sock.close()
+    status_line, _, rest = answer.partition(b'\r\n')
+    assert status_line.startswith(b'HTTP/1.1 '), answer
+    assert int(status_line.split(b' ')[1]) == 405, answer
+    assert b'MethodNotAllowed' in rest, answer
