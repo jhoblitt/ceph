@@ -26551,3 +26551,150 @@ def test_put_bucket_tagging_repeated_key():
                               Tagging={'TagSet': [{'Key': 'Team', 'Value': 'blue'}, {'Key': 'team', 'Value': 'red'}]})
     tagset = client.get_bucket_tagging(Bucket=bucket_name)['TagSet']
     assert sorted(tagset, key=lambda t: t['Key']) == [{'Key': 'Team', 'Value': 'blue'}, {'Key': 'team', 'Value': 'red'}]
+
+@pytest.mark.tagging
+@pytest.mark.fails_on_rgw
+def test_object_copy_tagging_invalid_directive():
+    # A copy naming an x-amz-tagging-directive other than COPY or REPLACE is
+    # refused 400 InvalidArgument and writes nothing. RGW reads no tagging
+    # directive, and copies.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='source', Body='asdf', Tagging='key1=value1')
+    e = assert_raises(ClientError, client.copy_object, Bucket=bucket_name, Key='copy',
+                      CopySource={'Bucket': bucket_name, 'Key': 'source'},
+                      TaggingDirective='MERGE', Tagging='key2=value2')
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'InvalidArgument'
+    e = assert_raises(ClientError, client.head_object, Bucket=bucket_name, Key='copy')
+    status, _ = _get_status_and_error_code(e.response)
+    assert status == 404
+
+@pytest.mark.tagging
+@pytest.mark.fails_on_rgw
+def test_object_copy_tagging_directive_bad_header():
+    # A copy whose tagging directive is REPLACE refuses an x-amz-tagging that
+    # does not parse, here eleven tags, under either metadata directive, and
+    # writes nothing. One whose tagging directive is COPY ignores the header
+    # and keeps its source's tags, under either metadata directive. RGW reads
+    # no tagging directive, and copies under the COPY metadata directive
+    # whatever the header holds.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='source', Body='asdf', Tagging='key1=value1')
+    copy_source = {'Bucket': bucket_name, 'Key': 'source'}
+    tagging = '&'.join('k{}=v'.format(i) for i in range(11))
+    for metadata_directive in ['COPY', 'REPLACE']:
+        e = assert_raises(ClientError, client.copy_object, Bucket=bucket_name, Key='refused',
+                          CopySource=copy_source, MetadataDirective=metadata_directive,
+                          TaggingDirective='REPLACE', Tagging=tagging)
+        status, _ = _get_status_and_error_code(e.response)
+        assert status == 400, metadata_directive
+        e = assert_raises(ClientError, client.head_object, Bucket=bucket_name, Key='refused')
+        status, _ = _get_status_and_error_code(e.response)
+        assert status == 404, metadata_directive
+
+        key = 'kept-' + metadata_directive
+        client.copy_object(Bucket=bucket_name, Key=key, CopySource=copy_source,
+                           MetadataDirective=metadata_directive, TaggingDirective='COPY', Tagging=tagging)
+        response = client.get_object_tagging(Bucket=bucket_name, Key=key)
+        assert response['TagSet'] == [{'Key': 'key1', 'Value': 'value1'}], metadata_directive
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_object_copy_tagging_directive_deny_request_tag():
+    # A bucket policy denying s3:PutObject for a request tag judges a copy by
+    # the tags its tagging directive has it store, whatever its metadata
+    # directive: one that replaces its tags with the denied tag is refused,
+    # and one that keeps its source's tags is served and keeps them, the tag
+    # header it sends ignored. RGW reads no tagging directive and adds no
+    # request tag to a copy's check.
+    def _copy(client, bucket_name, key, **kwargs):
+        # A copy of the bucket's 'source' to key.
+        return client.copy_object(Bucket=bucket_name, Key=key,
+                                  CopySource={'Bucket': bucket_name, 'Key': 'source'}, **kwargs)
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='source', Body='asdf', Tagging='project=src')
+    alt_client = get_alt_client()
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    policy_document = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource,
+             "Action": ["s3:GetObject", "s3:GetObjectTagging", "s3:PutObject", "s3:PutObjectTagging"]},
+            {"Effect": "Deny", "Principal": alt_principal, "Resource": resource, "Action": "s3:PutObject",
+             "Condition": {"StringEquals": {"s3:RequestObjectTag/classified": "yes"}}},
+        ]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    for metadata_directive in ['COPY', 'REPLACE']:
+        e = assert_raises(ClientError, _copy, alt_client, bucket_name, 'refused',
+                          MetadataDirective=metadata_directive, TaggingDirective='REPLACE', Tagging='classified=yes')
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 403, metadata_directive
+        assert error_code == 'AccessDenied', metadata_directive
+        e = assert_raises(ClientError, client.head_object, Bucket=bucket_name, Key='refused')
+        status, _ = _get_status_and_error_code(e.response)
+        assert status == 404, metadata_directive
+
+    _copy(alt_client, bucket_name, 'other', MetadataDirective='COPY', TaggingDirective='REPLACE', Tagging='other=1')
+    response = alt_client.get_object_tagging(Bucket=bucket_name, Key='other')
+    assert response['TagSet'] == [{'Key': 'other', 'Value': '1'}]
+
+    _copy(alt_client, bucket_name, 'kept', MetadataDirective='REPLACE', TaggingDirective='COPY', Tagging='classified=yes')
+    response = alt_client.get_object_tagging(Bucket=bucket_name, Key='kept')
+    assert response['TagSet'] == [{'Key': 'project', 'Value': 'src'}]
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_object_copy_tagging_directive_allow_request_tag():
+    # A bucket policy allowing s3:PutObject only for a request tag grants a
+    # copy that replaces its tags with that tag, whatever its metadata
+    # directive, and not one that keeps its source's tags while sending the
+    # tag header, nor one that replaces them with another value. RGW adds no
+    # request tag to a copy's check, and refuses each copy.
+    def _copy(client, bucket_name, key, **kwargs):
+        # A copy of the bucket's 'source' to key.
+        return client.copy_object(Bucket=bucket_name, Key=key,
+                                  CopySource={'Bucket': bucket_name, 'Key': 'source'}, **kwargs)
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='source', Body='asdf', Tagging='project=src')
+    alt_client = get_alt_client()
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    policy_document = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource,
+             "Action": ["s3:GetObject", "s3:GetObjectTagging", "s3:PutObjectTagging"]},
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource, "Action": "s3:PutObject",
+             "Condition": {"StringEquals": {"s3:RequestObjectTag/project": "a"}}},
+        ]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    for metadata_directive in ['COPY', 'REPLACE']:
+        key = 'allowed-' + metadata_directive
+        _copy(alt_client, bucket_name, key, MetadataDirective=metadata_directive,
+              TaggingDirective='REPLACE', Tagging='project=a')
+        response = alt_client.get_object_tagging(Bucket=bucket_name, Key=key)
+        assert response['TagSet'] == [{'Key': 'project', 'Value': 'a'}], metadata_directive
+
+    for setting in [dict(MetadataDirective='REPLACE', TaggingDirective='COPY', Tagging='project=a'),
+                    dict(TaggingDirective='REPLACE', Tagging='project=b')]:
+        e = assert_raises(ClientError, _copy, alt_client, bucket_name, 'refused', **setting)
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 403, setting
+        assert error_code == 'AccessDenied', setting
+        e = assert_raises(ClientError, client.head_object, Bucket=bucket_name, Key='refused')
+        status, _ = _get_status_and_error_code(e.response)
+        assert status == 404, setting
