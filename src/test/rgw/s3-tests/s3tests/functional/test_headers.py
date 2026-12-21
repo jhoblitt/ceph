@@ -770,6 +770,142 @@ def test_sigv4_without_signed_content_sha256():
     assert(resp.status_code == 200)
 
 @pytest.mark.auth_aws4
+@pytest.mark.checksum
+@pytest.mark.fails_on_rgw
+def test_sigv4_trailer_list_whitespace_checksum():
+    # X-Amz-Trailer is an HTTP list, so the white space around a comma is no
+    # part of the names beside it: a checksum trailer listed next to such a
+    # space is declared, and its value must be compared. A right value is
+    # stored and a wrong one refused, with nothing stored. RGW splits the list
+    # on commas alone, looks for a trailer whose name holds the space, finds
+    # none and stores the object.
+    bucket = get_new_bucket()
+    client = get_client()
+    signer = _get_s3sigv4_signer()
+    signer.payload = lambda request: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER'
+
+    def put(key, trailers, crc32):
+        body = ('b\r\nhello world\r\n0\r\nx-amz-meta-note:note\r\n'
+                'x-amz-checksum-crc32:' + crc32 + '\r\n\r\n').encode()
+        req = AWSRequest(method='PUT', url=get_config_endpoint() + '/' + bucket + '/' + key, data=body,
+                         headers={'Content-Encoding': 'aws-chunked',
+                                  'X-Amz-Decoded-Content-Length': '11',
+                                  'X-Amz-Sdk-Checksum-Algorithm': 'CRC32',
+                                  'X-Amz-Trailer': trailers})
+        signer.add_auth(req)
+        resp = requests.put(req.url, headers=dict(req.headers), data=body, verify=get_config_ssl_verify())
+        code = ET.fromstring(resp.content).findtext('Code') if resp.content else None
+        return resp.status_code, code
+
+    lists = {
+        'after': 'x-amz-meta-note, x-amz-checksum-crc32',
+        'before': 'x-amz-checksum-crc32 ,x-amz-meta-note',
+    }
+    for where, trailers in lists.items():
+        assert put('right-' + where, trailers, 'DUoRhQ==') == (200, None)
+        assert client.get_object(Bucket=bucket, Key='right-' + where)['Body'].read() == b'hello world'
+
+    # every list is tried before any is judged, so a failure names them all
+    answers = {where: put('wrong-' + where, trailers, 'AAAAAA==') for where, trailers in lists.items()}
+    assert answers == {where: (400, 'BadDigest') for where in lists}
+    for where in lists:
+        e = assert_raises(ClientError, client.head_object, Bucket=bucket, Key='wrong-' + where)
+        assert _get_status(e.response) == 404
+
+@pytest.mark.auth_aws4
+@pytest.mark.checksum
+@pytest.mark.fails_on_rgw
+def test_sigv4_trailer_list_repeated_header_refused():
+    # HTTP reads two X-Amz-Trailer headers as one list, while the signature
+    # here covers the last alone. Serving the request would either drop the
+    # checksum trailer the earlier header declares or take a name from a header
+    # nobody signed, so it is refused and nothing is stored. RGW reads the last
+    # header alone and stores the object, whose checksum is wrong.
+    bucket = get_new_bucket()
+    client = get_client()
+    signer = _get_s3sigv4_signer()
+    signer.payload = lambda request: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER'
+
+    def put(key, unsigned_trailers, trailers, crc32):
+        body = ('b\r\nhello world\r\n0\r\nx-amz-meta-note:note\r\n'
+                'x-amz-checksum-crc32:' + crc32 + '\r\n\r\n').encode()
+        req = AWSRequest(method='PUT', url=get_config_endpoint() + '/' + bucket + '/' + key, data=body,
+                         headers={'Content-Encoding': 'aws-chunked',
+                                  'Content-Length': str(len(body)),
+                                  'X-Amz-Decoded-Content-Length': '11',
+                                  'X-Amz-Sdk-Checksum-Algorithm': 'CRC32',
+                                  'X-Amz-Trailer': trailers})
+        signer.add_auth(req)
+        # http.client sends a repeated header, which requests cannot
+        scheme, host, port = _x38_host_port()
+        if scheme == 'https':
+            import ssl
+            ctx = None if get_config_ssl_verify() else ssl._create_unverified_context()
+            conn = http.client.HTTPSConnection(host, port, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(host, port)
+        try:
+            conn.putrequest('PUT', '/' + bucket + '/' + key, skip_accept_encoding=True)
+            for value in unsigned_trailers:
+                conn.putheader('X-Amz-Trailer', value)
+            for k, v in req.headers.items():
+                conn.putheader(k, v)
+            conn.endheaders(body)
+            resp = conn.getresponse()
+            content = resp.read()
+        finally:
+            conn.close()
+        return resp.status, ET.fromstring(content).findtext('Code') if content else None
+
+    # the same request with the one header it signs is served
+    assert put('once', [], 'x-amz-meta-note,x-amz-checksum-crc32', 'DUoRhQ==') == (200, None)
+    assert put('twice', ['x-amz-checksum-crc32'], 'x-amz-meta-note', 'AAAAAA==') == (400, 'InvalidArgument')
+    e = assert_raises(ClientError, client.head_object, Bucket=bucket, Key='twice')
+    assert _get_status(e.response) == 404
+
+@pytest.mark.auth_aws4
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_rgw
+def test_sigv4_preflight_repeated_trailer_header_refused():
+    # A repeated X-Amz-Trailer is refused whatever the request, a signed CORS
+    # preflight included, though it has no payload. RGW reads the last header
+    # alone and grants the preflight.
+    bucket = get_new_bucket()
+    get_client().put_bucket_cors(Bucket=bucket, CORSConfiguration={
+        'CORSRules': [{'AllowedMethods': ['PUT'], 'AllowedOrigins': ['example'], 'AllowedHeaders': ['*']}]})
+    # a preflight is signed over the method it asks for
+    req = AWSRequest(method='PUT', url=get_config_endpoint() + '/' + bucket + '/key',
+                     headers={'X-Amz-Trailer': 'x-amz-checksum-crc32'})
+    _get_s3sigv4_signer().add_auth(req)
+
+    def preflight(unsigned_trailers):
+        # http.client sends a repeated header, which requests cannot
+        scheme, host, port = _x38_host_port()
+        if scheme == 'https':
+            import ssl
+            ctx = None if get_config_ssl_verify() else ssl._create_unverified_context()
+            conn = http.client.HTTPSConnection(host, port, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(host, port)
+        try:
+            conn.putrequest('OPTIONS', '/' + bucket + '/key', skip_accept_encoding=True)
+            conn.putheader('Origin', 'example')
+            conn.putheader('Access-Control-Request-Method', 'PUT')
+            for value in unsigned_trailers:
+                conn.putheader('X-Amz-Trailer', value)
+            for k, v in req.headers.items():
+                conn.putheader(k, v)
+            conn.endheaders()
+            resp = conn.getresponse()
+            content = resp.read()
+        finally:
+            conn.close()
+        return resp.status, ET.fromstring(content).findtext('Code') if content else None
+
+    assert preflight([]) == (200, None)
+    assert preflight(['x-amz-checksum-crc32']) == (400, 'InvalidArgument')
+
+@pytest.mark.auth_aws4
 def test_sigv4_xgoog_signed():
     signer = _get_s3sigv4_signer()
     req = AWSRequest(
