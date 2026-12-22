@@ -26992,3 +26992,27 @@ def test_multipart_upload_part_acl_header():
         assert [g['Permission'] for g in grants if g['Grantee'].get('URI') == 'http://acs.amazonaws.com/groups/global/AllUsers'] == ['READ']
         upload_id = client.create_multipart_upload(Bucket=bucket_name, Key=key, ACL='public-read')['UploadId']
     client.abort_multipart_upload(Bucket=bucket_name, Key=key, UploadId=upload_id)
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_allow_null_false_key_absent():
+    # An Allow under Null aws:Referer false asks for the key's presence, so it
+    # does not grant a request that sends no Referer. RGW at v19.2.7 ignores
+    # the condition's value, holds it on the absent key and serves the request, and
+    # v20.2.4 refuses it.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = 'foo'
+    client.put_object(Bucket=bucket_name, Key=key, Body='foo')
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    policy_document = make_json_policy("s3:GetObject", resource, conditions={"Null": {"aws:Referer": "false"}})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    e = assert_raises(ClientError, get_alt_client().get_object, Bucket=bucket_name, Key=key)
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+
+    # the same grant asking for the key's absence serves it
+    policy_document = make_json_policy("s3:GetObject", resource, conditions={"Null": {"aws:Referer": "true"}})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+    assert _get_body(get_alt_client().get_object(Bucket=bucket_name, Key=key)) == 'foo'
