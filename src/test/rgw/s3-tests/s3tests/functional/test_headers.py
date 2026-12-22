@@ -1362,3 +1362,68 @@ def test_x38_retarget_bad_percent_escape_in_path(form):
     target = 'http://%s?x/%s/%s%%zz%s%s' % (host, bucket, key, sep, query)
     status, body = _x38_send(target, headers)
     _x38_assert_property(status, body)
+
+
+@pytest.mark.auth_common
+@pytest.mark.fails_on_rgw
+def test_query_signature_and_arguments_disagree():
+    # SigV4's canonical query splits a token at its first '=' and url-decodes
+    # the name and the value apart, while RGWHTTPArgs::parse url-decodes the
+    # token whole and splits what that gives. A query the two read differently
+    # would be served on arguments its signature does not cover, so it is
+    # refused, whoever sends it. Each query below is sent on every signing
+    # route, with a signature that is good for its canonical form.
+    bucket, key = _x38_make_object()
+    get_client().put_object_acl(Bucket=bucket, Key=key, ACL='public-read')
+    path = '/' + bucket + '/' + key
+    scheme, host, _ = _x38_host_port()
+    url = scheme + '://' + host + path
+    creds = Credentials(access_key=get_main_aws_access_key(), secret_key=get_main_aws_secret_key())
+
+    def signed(route, canonical):
+        # what the route adds to the query, and its headers
+        if route == 'anonymous':
+            return [], {}
+        signer, query = {
+            'sigv4_header': (_get_s3sigv4_signer(), canonical),
+            'sigv4_presigned': (_get_s3sigv4_query_signer(), canonical),
+            # SigV2 signs none of the arguments sent here
+            'sigv2_header': (HmacV1Auth(credentials=creds), ''),
+            'sigv2_presigned': (HmacV1QueryAuth(credentials=creds, expires=3600), ''),
+        }[route]
+        req = AWSRequest(method='GET', url=url + ('?' + query if query else ''))
+        signer.add_auth(req)
+        if route.endswith('header'):
+            return [], dict(req.headers)
+        names = ('X-Amz-Algorithm', 'X-Amz-Credential', 'X-Amz-Date', 'X-Amz-Expires', 'X-Amz-SignedHeaders',
+                 'X-Amz-Signature', 'AWSAccessKeyId', 'Expires', 'Signature')
+        return [p for p in urlsplit(req.url).query.split('&') if p.split('=')[0] in names], {}
+
+    def get(route, sent, canonical):
+        added, headers = signed(route, canonical)
+        return _x38_send(path + '?' + '&'.join([sent] + added), headers)
+
+    # a query as sent, and one with its canonical form, which botocore signs
+    queries = {
+        'percent ends value': ('x=%', 'x='),
+        'one hex digit ends value': ('x=%4', 'x='),
+        'bad hex digit in value': ('x=%zz', 'x='),
+        'one hex digit ends name': ('x%4=1', 'x=1'),
+        'escaped = before a raw one': ('x%3Dy=1', 'x%3Dy=1'),
+        'escaped = alone': ('x%3Dy', 'x%3Dy='),
+        'leading ?': ('?x=1', '%3Fx=1'),
+        'two spellings of an x-amz- name': ('x-amz-z=2&X-Amz-Z=1', 'X-Amz-Z=1&x-amz-z=2'),
+        'unfolded signature name': ('X-AMZ-SIGNATURE=1', 'X-AMZ-SIGNATURE=1'),
+        'nameless value and empty token': ('=x&&y=1', '=x&y=1'),
+    }
+    answers = {}
+    for route in ['sigv4_header', 'sigv4_presigned', 'sigv2_header', 'sigv2_presigned', 'anonymous']:
+        # a query both read alike is served
+        assert get(route, 'x=a%3Db', 'x=a%3Db') == (200, _X38_CANARY), route
+        for name, (sent, canonical) in queries.items():
+            if route == 'sigv4_presigned' and name == 'unfolded signature name':
+                # a presigned request's canonical query leaves it out in any case
+                canonical = ''
+            answers[route, name] = get(route, sent, canonical)[0]
+    # every query is sent before any is judged, so a failure names them all
+    assert {k: status for k, status in answers.items() if status != 400} == {}
