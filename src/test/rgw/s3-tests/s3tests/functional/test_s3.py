@@ -26765,3 +26765,36 @@ def test_versioning_version_id_with_underscore_missing():
     assert _get_body(client.get_object(Bucket=bucket_name, Key=key)) == 'bar'
     grants = client.get_object_acl(Bucket=bucket_name, Key=key, VersionId=version_id)['Grants']
     assert [g['Permission'] for g in grants] == ['FULL_CONTROL']
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_deny_multi_delete_existing_tag():
+    # A Deny of s3:DeleteObject conditioned on an existing tag binds a
+    # DeleteObjects of the tagged key as it binds a DeleteObject of it.
+    # TODO: remove fails_on_rgw when RGW evaluates each key of a DeleteObjects
+    # with the key's tags:
+    # https://github.com/jhoblitt/rgw-go/blob/main/docs/ceph-upstream-bugs.md#radosgws-deleteobjects-evaluates-each-keys-delete-permission-without-the-keys-tags
+    bucket_name = _create_objects(keys=['protected', 'other', 'untagged'])
+    client = get_client()
+    for key, value in [('protected', 'true'), ('other', 'false')]:
+        client.put_object_tagging(Bucket=bucket_name, Key=key,
+                                  Tagging={'TagSet': [{'Key': 'protected', 'Value': value}]})
+    resource = _make_arn_resource("{}/*".format(bucket_name))
+    policy_document = make_json_policy("s3:DeleteObject", resource, effect="Deny",
+                                       conditions={"StringEquals": {"s3:ExistingObjectTag/protected": "true"}})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    try:
+        e = assert_raises(ClientError, client.delete_object, Bucket=bucket_name, Key='protected')
+        assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+
+        response = client.delete_objects(Bucket=bucket_name,
+                                         Delete={'Objects': [{'Key': key} for key in ['protected', 'other', 'untagged']]})
+        assert sorted(d['Key'] for d in response.get('Deleted', [])) == ['other', 'untagged']
+        assert [(err['Key'], err['Code']) for err in response.get('Errors', [])] == [('protected', 'AccessDenied')]
+        assert _get_keys(client.list_objects_v2(Bucket=bucket_name)) == ['protected']
+    finally:
+        # the teardown deletes with DeleteObjects, which the policy refuses
+        client.delete_bucket_policy(Bucket=bucket_name)
