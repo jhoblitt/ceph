@@ -26728,6 +26728,53 @@ def test_options_asterisk_target():
     assert int(status_line.split(b' ')[1]) == 405, answer
     assert b'MethodNotAllowed' in rest, answer
 
+def test_two_framings_end_connection():
+    # A request that carries both a Content-Length and a chunked
+    # Transfer-Encoding ends where its reader's choice of the two puts it. A
+    # gateway may refuse it (RGW answers 400) or serve it by its chunks (RFC
+    # 9112, section 6.3), but it must not read another request behind it: the
+    # connection ends with the one answer, whatever the order of the fields and
+    # wherever the request stands on its connection.
+    host = get_config_host()
+
+    def statuses(requests):
+        # the statuses of the answers to requests written at once, up to the
+        # end of the connection
+        sock = socket.create_connection((host, get_config_port()), timeout=10)
+        try:
+            if get_config_is_secure():
+                ctx = ssl.create_default_context()
+                if not get_config_ssl_verify():
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE
+                sock = ctx.wrap_socket(sock, server_hostname=host)
+            sock.sendall(requests)
+            answer = b''
+            while True:
+                try:
+                    data = sock.recv(65536)
+                except ConnectionResetError:
+                    # closed with bytes it had not read
+                    break
+                if not data:
+                    break
+                answer += data
+        finally:
+            sock.close()
+        return re.findall(rb'HTTP/1\.1 (\d{3})', answer)
+
+    get = b'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n'
+    last = get + b'Connection: close\r\n\r\n'
+    # the gateway answers a request behind another on this connection
+    assert len(statuses(get + b'\r\n' + last)) == 2
+
+    length, chunked = b'Content-Length: 3\r\n', b'Transfer-Encoding: chunked\r\n'
+    for fields in (length + chunked, chunked + length):
+        put = b'PUT /two-framings/foo HTTP/1.1\r\nHost: 127.0.0.1\r\n' + fields + b'\r\n3\r\nbar\r\n0\r\n\r\n'
+        assert len(statuses(put + last)) == 1, fields
+        # behind another request: at most the two are answered
+        assert len(statuses(get + b'\r\n' + put + last)) <= 2, fields
+
 def test_versioning_version_id_with_underscore_missing():
     # RGW leaves the underscore out of the version ids it generates, since an
     # object's RADOS name joins its version id and its key with one. A versionId
