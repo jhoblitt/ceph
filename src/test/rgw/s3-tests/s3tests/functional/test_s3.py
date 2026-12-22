@@ -26845,3 +26845,36 @@ def test_bucket_policy_deny_multi_delete_existing_tag():
     finally:
         # the teardown deletes with DeleteObjects, which the policy refuses
         client.delete_bucket_policy(Bucket=bucket_name)
+
+# RGW stores a part under any 32-bit number through v19.2.7 and v20.2.4.
+@pytest.mark.fails_on_rgw
+def test_multipart_upload_part_number_out_of_range():
+    # A part is numbered from 1 to 10,000. UploadPart and UploadPartCopy refuse
+    # any other number and store nothing under it.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = 'foo'
+    client.put_object(Bucket=bucket_name, Key='source', Body='bar')
+    upload_id = client.create_multipart_upload(Bucket=bucket_name, Key=key)['UploadId']
+    part = {'Bucket': bucket_name, 'Key': key, 'UploadId': upload_id}
+    source = {'Bucket': bucket_name, 'Key': 'source'}
+
+    def answer(send, **params):
+        try:
+            return send(**part, **params)['ResponseMetadata']['HTTPStatusCode']
+        except ClientError as e:
+            return _get_status_and_error_code(e.response)
+
+    try:
+        numbers = [0, -1, 10001, 2**31 - 1, 2**32 + 1]
+        refused = {n: (400, 'InvalidArgument') for n in numbers}
+        assert {n: answer(client.upload_part, PartNumber=n, Body='bar') for n in numbers} == refused
+        assert {n: answer(client.upload_part_copy, PartNumber=n, CopySource=source) for n in numbers} == refused
+        assert 'Parts' not in client.list_parts(**part)
+
+        for n in (1, 10000):
+            assert answer(client.upload_part, PartNumber=n, Body='bar') == 200
+            assert answer(client.upload_part_copy, PartNumber=n, CopySource=source) == 200
+        assert [p['PartNumber'] for p in client.list_parts(**part)['Parts']] == [1, 10000]
+    finally:
+        client.abort_multipart_upload(**part)
