@@ -3145,3 +3145,82 @@ def test_get_account_summary_policy(iam_root):
   assert 'UsersQuota' in summary
   assert 'GroupsQuota' in summary
   assert 'AccessKeysPerUserQuota' in summary
+
+
+@pytest.mark.user_policy
+@pytest.mark.iam_account
+@pytest.mark.iam_cross_account
+@pytest.mark.fails_on_rgw
+def test_account_user_policy_resource_tenant_case(iam_root):
+    # an ARN's account is the tenant of the bucket it names, and tenant names
+    # are case-sensitive
+    from botocore.handlers import validate_bucket_name
+    from . import get_tenant_client, get_tenant_name
+
+    tenant = get_tenant_name()
+    other_case = tenant.swapcase()
+    if other_case == tenant:
+        pytest.skip('[s3 tenant] tenant has no letter')
+
+    path = get_iam_path_prefix()
+    user_name = make_iam_name('TenantCase')
+    user_arn = iam_root.create_user(UserName=user_name, Path=path)['User']['Arn']
+    key = iam_root.create_access_key(UserName=user_name)['AccessKey']
+    client = get_iam_s3client(aws_access_key_id=key['AccessKeyId'],
+                              aws_secret_access_key=key['SecretAccessKey'])
+    client.meta.events.unregister('before-parameter-build.s3', validate_bucket_name)
+
+    # a tenant's bucket whose policy lets the user read it, so that the user's
+    # own policy decides
+    tenant_client = get_tenant_client()
+    bucket = get_new_bucket(tenant_client)
+    tenant_client.put_object(Bucket=bucket, Key='key', Body='bar')
+    tenant_client.put_bucket_policy(Bucket=bucket, Policy=json.dumps({
+        'Version': '2012-10-17',
+        'Statement': [{
+            'Effect': 'Allow',
+            'Principal': {'AWS': user_arn},
+            'Action': 's3:GetObject',
+            'Resource': f'arn:aws:s3::{tenant}:{bucket}/*'
+            }]
+        }))
+
+    def get_object():
+        return client.get_object(Bucket=f'{tenant}:{bucket}', Key='key')
+
+    def put_user_policy(*statements):
+        iam_root.put_user_policy(UserName=user_name, PolicyName='TenantCase', PolicyDocument=json.dumps({
+            'Version': '2012-10-17',
+            'Statement': [dict(s, Action='s3:GetObject') for s in statements]
+            }))
+
+    def expect_served():
+        # the key and the policy may take a bit to start working
+        retry_on('InvalidAccessKeyId AccessDenied', 10, get_object)
+
+    def expect_refused():
+        # the policy may take a bit to start working
+        for i in range(10):
+            try:
+                get_object()
+            except ClientError as e:
+                assert (403, 'AccessDenied') == _get_status_and_error_code(e.response)
+                return
+            time.sleep(i)
+        pytest.fail('the object is served')
+
+    named = f'arn:aws:s3::{tenant}:{bucket}/*'
+    misnamed = f'arn:aws:s3::{other_case}:{bucket}/*'
+    allow_all = {'Effect': 'Allow', 'Resource': '*'}
+
+    # an Allow applies to the tenant it names alone
+    put_user_policy({'Effect': 'Allow', 'Resource': named})
+    expect_served()
+    put_user_policy({'Effect': 'Allow', 'Resource': misnamed})
+    expect_refused()
+
+    # a Deny's NotResource excepts the tenant it names alone
+    put_user_policy(allow_all, {'Effect': 'Deny', 'NotResource': named})
+    expect_served()
+    put_user_policy(allow_all, {'Effect': 'Deny', 'NotResource': misnamed})
+    expect_refused()
