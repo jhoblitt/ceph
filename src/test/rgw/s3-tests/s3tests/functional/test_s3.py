@@ -26727,3 +26727,41 @@ def test_options_asterisk_target():
     assert status_line.startswith(b'HTTP/1.1 '), answer
     assert int(status_line.split(b' ')[1]) == 405, answer
     assert b'MethodNotAllowed' in rest, answer
+
+def test_versioning_version_id_with_underscore_missing():
+    # RGW leaves the underscore out of the version ids it generates, since an
+    # object's RADOS name joins its version id and its key with one. A versionId
+    # that holds an underscore is answered as any other id the key has no version
+    # for: a read and an ACL write 404, a delete 204, and the key's one version
+    # stays as it was.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+    key = 'foo'
+    version_id = client.put_object(Bucket=bucket_name, Key=key, Body='bar')['VersionId']
+
+    def answers(missing_id):
+        target = {'Bucket': bucket_name, 'Key': key, 'VersionId': missing_id}
+        e = assert_raises(ClientError, client.get_object, **target)
+        get = _get_status_and_error_code(e.response)
+        e = assert_raises(ClientError, client.put_object_acl, ACL='public-read', **target)
+        put_acl = _get_status_and_error_code(e.response)
+        response = client.delete_object(**target)
+        return {
+            'get_object': get,
+            'put_object_acl': put_acl,
+            'delete_object': (response['ResponseMetadata']['HTTPStatusCode'], response.get('DeleteMarker')),
+        }
+
+    # the ids differ in the underscore alone
+    plain = answers('aaaabbbbccccddddeeeeffffxgggg')
+    underscore = answers('aaaabbbbccccddddeeeeffff_gggg')
+    assert {op: answer[0] for op, answer in plain.items()} == {'get_object': 404, 'put_object_acl': 404, 'delete_object': 204}
+    assert underscore == plain
+
+    response = client.list_object_versions(Bucket=bucket_name)
+    assert [v['VersionId'] for v in response['Versions']] == [version_id]
+    assert 'DeleteMarkers' not in response
+    assert _get_body(client.get_object(Bucket=bucket_name, Key=key)) == 'bar'
+    grants = client.get_object_acl(Bucket=bucket_name, Key=key, VersionId=version_id)['Grants']
+    assert [g['Permission'] for g in grants] == ['FULL_CONTROL']
