@@ -1427,3 +1427,43 @@ def test_query_signature_and_arguments_disagree():
             answers[route, name] = get(route, sent, canonical)[0]
     # every query is sent before any is judged, so a failure names them all
     assert {k: status for k, status in answers.items() if status != 400} == {}
+
+
+@pytest.mark.auth_aws4
+@pytest.mark.fails_on_rgw
+def test_sigv4_signed_copy_source_with_double_space():
+    # SigV4's canonical headers shorten a run of spaces in a value to one
+    # space, so the copy sources '/bucket/a b' and '/bucket/a  b' have one
+    # signature and name two keys. A signature must fix the key a copy reads,
+    # so the raw double space is refused. Percent-encoded, as S3 documents the
+    # header, each source has a signature of its own and is served.
+    bucket = get_new_bucket()
+    client = get_client()
+    one, two = b'the key with one space', b'the key with two spaces'
+    client.put_object(Bucket=bucket, Key='a b', Body=one)
+    client.put_object(Bucket=bucket, Key='a  b', Body=two)
+
+    def copy(dst, signed, sent):
+        # the answer to a copy signed for one source and sent with another,
+        # and what the copy wrote
+        url = '%s/%s/%s' % (get_config_endpoint(), bucket, dst)
+        req = AWSRequest(method='PUT', url=url, headers={'x-amz-copy-source': '/' + bucket + '/' + signed})
+        _get_s3sigv4_signer().add_auth(req)
+        headers = dict(req.headers)
+        headers['x-amz-copy-source'] = '/' + bucket + '/' + sent
+        resp = requests.put(url, headers=headers, verify=get_config_ssl_verify())
+        if resp.status_code != 200:
+            return resp.status_code, ET.fromstring(resp.content).findtext('Code')
+        return resp.status_code, client.get_object(Bucket=bucket, Key=dst)['Body'].read()
+
+    assert copy('raw-one', 'a b', 'a b') == (200, one)
+    assert copy('encoded-one', 'a%20b', 'a%20b') == (200, one)
+    assert copy('encoded-two', 'a%20%20b', 'a%20%20b') == (200, two)
+    assert copy('encoded-swapped', 'a%20b', 'a%20%20b') == (403, 'SignatureDoesNotMatch')
+
+    # both are sent before either is judged, so a failure names them both
+    answers = {
+        'signed with one space, sent with two': copy('swapped', 'a b', 'a  b'),
+        'signed and sent with two': copy('raw-two', 'a  b', 'a  b'),
+    }
+    assert {k: v for k, v in answers.items() if v != (400, 'InvalidArgument')} == {}
