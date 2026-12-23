@@ -27190,3 +27190,50 @@ def test_bucket_policy_allow_put_obj_acl_key_other_case():
         e = assert_raises(ClientError, alt_client.put_object, Bucket=bucket_name, Key='foo', Body='bar', ACL='public-read')
         assert _get_status_and_error_code(e.response) == (403, 'AccessDenied'), condition
     alt_client.put_object(Bucket=bucket_name, Key='foo', Body='bar', ACL='bucket-owner-full-control')
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_deny_null_username_anonymous():
+    # An anonymous request has no aws:username, so a Deny under Null aws:username
+    # true refuses it and serves a signed one. RGW gives it the name anonymous,
+    # and serves both.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    allow = Statement("s3:GetObject", resource)
+    policy_document = Policy().add_statement(allow).to_json()
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+    unauthenticated_client = get_unauthenticated_client()
+    assert _get_body(unauthenticated_client.get_object(Bucket=bucket_name, Key='foo')) == 'bar'
+
+    deny = Statement("s3:GetObject", resource, effect="Deny", condition={"Null": {"aws:username": "true"}})
+    policy_document = Policy().add_statement(allow).add_statement(deny).to_json()
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+    assert _get_body(get_alt_client().get_object(Bucket=bucket_name, Key='foo')) == 'bar'
+    e = assert_raises(ClientError, unauthenticated_client.get_object, Bucket=bucket_name, Key='foo')
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_allow_stringlike_username_anonymous():
+    # An Allow to everyone under StringLike aws:username * grants a signed
+    # GetObject and not an anonymous one, which has no such key. RGW gives it the
+    # name anonymous, which the pattern matches, and serves both.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    policy_document = make_json_policy("s3:GetObject", resource, conditions={"StringLike": {"aws:username": "*"}})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+    assert _get_body(get_alt_client().get_object(Bucket=bucket_name, Key='foo')) == 'bar'
+    unauthenticated_client = get_unauthenticated_client()
+    e = assert_raises(ClientError, unauthenticated_client.get_object, Bucket=bucket_name, Key='foo')
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+
+    # a negated operator holds on the absent key, and serves it
+    policy_document = make_json_policy("s3:GetObject", resource, conditions={"StringNotEquals": {"aws:username": "nobody"}})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+    assert _get_body(unauthenticated_client.get_object(Bucket=bucket_name, Key='foo')) == 'bar'
