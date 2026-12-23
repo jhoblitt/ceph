@@ -27237,3 +27237,32 @@ def test_bucket_policy_allow_stringlike_username_anonymous():
     policy_document = make_json_policy("s3:GetObject", resource, conditions={"StringNotEquals": {"aws:username": "nobody"}})
     client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
     assert _get_body(unauthenticated_client.get_object(Bucket=bucket_name, Key='foo')) == 'bar'
+
+
+@pytest.mark.fails_on_rgw
+def test_subuser_read_access_creates_no_bucket():
+    # The key of a subuser of the main user's with read access, as radosgw-admin
+    # subuser create --access=read makes it, lists the user's buckets and creates
+    # none. RGW lets it create one. The conf names the key in [s3 main], and the
+    # test skips without it.
+    import configparser
+    cfg = configparser.RawConfigParser()
+    cfg.read(os.environ['S3TEST_CONF'])
+    access_key = cfg.get('s3 main', 'read_subuser_access_key', fallback=None)
+    secret_key = cfg.get('s3 main', 'read_subuser_secret_key', fallback=None)
+    if not access_key or not secret_key:
+        pytest.skip('[s3 main] names no read_subuser_access_key and read_subuser_secret_key')
+    subuser_config = botocore.config.Config(signature_version='s3v4')
+    subuser_client = boto3.client('s3', aws_access_key_id=access_key, aws_secret_access_key=secret_key, endpoint_url=get_config_endpoint(), verify=get_config_ssl_verify(), config=subuser_config)
+
+    client = get_client()
+    bucket_name = get_new_bucket(client)
+    assert bucket_name in get_buckets_list(subuser_client, bucket_name)
+    refused_name = get_new_bucket_name()
+    e = assert_raises(ClientError, subuser_client.create_bucket, Bucket=refused_name)
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+    assert get_buckets_list(client, refused_name) == []
+
+    # the user's own key creates it
+    client.create_bucket(Bucket=refused_name)
+    assert refused_name in get_buckets_list(subuser_client, refused_name)
