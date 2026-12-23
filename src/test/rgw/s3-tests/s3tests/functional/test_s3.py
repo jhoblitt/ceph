@@ -27129,3 +27129,64 @@ def test_multi_object_delete_content_md5_mismatch():
     res = delete_objects(body)
     assert res.status_code == 200
     assert _get_keys(client.list_objects(Bucket=bucket_name)) == []
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_allow_null_false_put_obj_no_acl():
+    # An Allow under Null s3:x-amz-acl false asks for an ACL header, so it does
+    # not grant a PutObject that sends none. RGW adds the key, empty, to the check
+    # of such a request, and v20.2.4 reads it as present and serves the request.
+    # v19.2.7 refuses it, its Null holding on an absent key alone.
+    bucket_name = get_new_bucket()
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    policy_document = make_json_policy("s3:PutObject", resource, conditions={"Null": {"s3:x-amz-acl": "false"}})
+    get_client().put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    e = assert_raises(ClientError, get_alt_client().put_object, Bucket=bucket_name, Key='foo', Body='bar')
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_allow_stringlike_put_obj_no_acl():
+    # An Allow under StringLike s3:x-amz-acl * grants a PutObject that names an
+    # ACL and not one that sends no ACL header, for which the key is absent. RGW
+    # adds the key, empty, which the pattern matches, and serves both.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    # setting an ACL needs s3:PutObjectAcl too, and a bucket with ACLs disabled
+    # takes no canned ACL but this one
+    policy_document = make_json_policy(["s3:PutObject", "s3:PutObjectAcl"], resource, conditions={"StringLike": {"s3:x-amz-acl": "*"}})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+    alt_client.put_object(Bucket=bucket_name, Key='foo', Body='bar', ACL='bucket-owner-full-control')
+    e = assert_raises(ClientError, alt_client.put_object, Bucket=bucket_name, Key='foo', Body='bar')
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+
+    # a negated operator holds on the absent key, and serves it
+    policy_document = make_json_policy("s3:PutObject", resource, conditions={"StringNotEquals": {"s3:x-amz-acl": "public-read"}})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+    alt_client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_allow_put_obj_acl_key_other_case():
+    # A condition key's name matches in any case, so an Allow on S3:X-Amz-Acl
+    # that asks for no ACL header, or for bucket-owner-full-control where there is
+    # one, does not grant a PutObject that sends public-read. RGW finds no key
+    # under that spelling, holds the condition as on an absent key and serves it.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    for condition in [{"Null": {"S3:X-Amz-Acl": "true"}},
+                      {"StringEqualsIfExists": {"S3:X-Amz-Acl": "bucket-owner-full-control"}}]:
+        policy_document = make_json_policy(["s3:PutObject", "s3:PutObjectAcl"], resource, conditions=condition)
+        client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+        alt_client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+        e = assert_raises(ClientError, alt_client.put_object, Bucket=bucket_name, Key='foo', Body='bar', ACL='public-read')
+        assert _get_status_and_error_code(e.response) == (403, 'AccessDenied'), condition
+    alt_client.put_object(Bucket=bucket_name, Key='foo', Body='bar', ACL='bucket-owner-full-control')
