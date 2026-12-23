@@ -27169,3 +27169,24 @@ def test_bucket_policy_allow_stringlike_put_obj_no_acl():
     policy_document = make_json_policy("s3:PutObject", resource, conditions={"StringNotEquals": {"s3:x-amz-acl": "public-read"}})
     client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
     alt_client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_allow_put_obj_acl_key_other_case():
+    # A condition key's name matches in any case, so an Allow on S3:X-Amz-Acl
+    # that asks for no ACL header, or for bucket-owner-full-control where there is
+    # one, does not grant a PutObject that sends public-read. RGW finds no key
+    # under that spelling, holds the condition as on an absent key and serves it.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    for condition in [{"Null": {"S3:X-Amz-Acl": "true"}},
+                      {"StringEqualsIfExists": {"S3:X-Amz-Acl": "bucket-owner-full-control"}}]:
+        policy_document = make_json_policy(["s3:PutObject", "s3:PutObjectAcl"], resource, conditions=condition)
+        client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+        alt_client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+        e = assert_raises(ClientError, alt_client.put_object, Bucket=bucket_name, Key='foo', Body='bar', ACL='public-read')
+        assert _get_status_and_error_code(e.response) == (403, 'AccessDenied'), condition
+    alt_client.put_object(Bucket=bucket_name, Key='foo', Body='bar', ACL='bucket-owner-full-control')
