@@ -16180,6 +16180,38 @@ def test_object_lock_put_obj_lock():
     assert response['Status'] == 'Enabled'
 
 
+def test_object_lock_create_bucket_enabled_folds_ascii_only():
+    # x-amz-bucket-object-lock-enabled is true or false in any ASCII case. The
+    # long s, U+017F, folds to s in Unicode alone, so false spelled with one is
+    # neither, and no bucket is created.
+    client = get_client()
+    header = 'x-amz-bucket-object-lock-enabled'
+    value = None
+
+    def sign_value(params, **kwargs):
+        params['headers'][header] = value
+
+    def send_utf8(request, **kwargs):
+        # http.client writes a str as Latin-1, and the signature covers UTF-8
+        request.headers[header] = value.encode('utf-8')
+
+    client.meta.events.register('before-call.s3.CreateBucket', sign_value)
+    client.meta.events.register('before-send.s3.CreateBucket', send_utf8)
+
+    for value in ['fal\u017fe', 'FAL\u017fE']:
+        bucket_name = get_new_bucket_name()
+        e = assert_raises(ClientError, client.create_bucket, Bucket=bucket_name)
+        assert _get_status_and_error_code(e.response) == (400, 'InvalidArgument')
+        e = assert_raises(ClientError, client.head_bucket, Bucket=bucket_name)
+        assert _get_status(e.response) == 404
+
+    for value in ['false', 'FALSE']:
+        bucket_name = get_new_bucket_name()
+        client.create_bucket(Bucket=bucket_name)
+        e = assert_raises(ClientError, client.get_object_lock_configuration, Bucket=bucket_name)
+        assert _get_status_and_error_code(e.response) == (404, 'ObjectLockConfigurationNotFoundError')
+
+
 def test_object_lock_put_obj_lock_invalid_bucket():
     bucket_name = get_new_bucket_name()
     client = get_client()
