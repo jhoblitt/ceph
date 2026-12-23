@@ -1467,3 +1467,50 @@ def test_sigv4_signed_copy_source_with_double_space():
         'signed and sent with two': copy('raw-two', 'a  b', 'a  b'),
     }
     assert {k: v for k, v in answers.items() if v != (400, 'InvalidArgument')} == {}
+
+
+def test_put_object_if_none_match_star_blank_continuation_line():
+    # White space at the end of a header's value is no part of it, on a
+    # continuation line too (RFC 9110, section 5.5, and RFC 9112, section 5.2),
+    # so 'If-None-Match: *' followed by a blank one still finds the object
+    # there, however the request is signed.
+    bucket = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket, Key='foo', Body=b'one')
+    client.put_bucket_acl(Bucket=bucket, ACL='public-read-write')
+    url = '%s/%s/foo' % (get_config_endpoint(), bucket)
+    scheme, host, port = _x38_host_port()
+    creds = Credentials(access_key=get_main_aws_access_key(), secret_key=get_main_aws_secret_key())
+
+    def put(route, value):
+        # the answer to a PUT that sends value, and what the key then holds
+        signed = {'If-None-Match': '*'} if route == 'sigv4' else {}
+        req = AWSRequest(method='PUT', url=url, headers=signed, data=b'two')
+        if route.startswith('sigv4'):
+            _get_s3sigv4_signer().add_auth(req)
+        elif route == 'sigv2':
+            HmacV1Auth(credentials=creds).add_auth(req)
+        headers = dict(req.headers)
+        headers['If-None-Match'] = value
+        if scheme == 'https':
+            import ssl
+            ctx = None if get_config_ssl_verify() else ssl._create_unverified_context()
+            conn = http.client.HTTPSConnection(host, port, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(host, port)
+        try:
+            # requests refuses a value that holds a line break
+            conn.request('PUT', urlsplit(url).path, body=b'two', headers=headers)
+            resp = conn.getresponse()
+            resp.read()
+        finally:
+            conn.close()
+        return resp.status, client.get_object(Bucket=bucket, Key='foo')['Body'].read()
+
+    answers = {}
+    for route in ['sigv4', 'sigv4, header unsigned', 'sigv2', 'anonymous']:
+        for value in ['*', '*\r\n ', '*\r\n\t', '*\r\n \r\n \t']:
+            answers[route, value] = put(route, value)
+            client.put_object(Bucket=bucket, Key='foo', Body=b'one')
+    # every request is sent before any is judged, so a failure names them all
+    assert {k: v for k, v in answers.items() if v != (412, b'one')} == {}
