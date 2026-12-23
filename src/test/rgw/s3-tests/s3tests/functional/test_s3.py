@@ -26942,3 +26942,77 @@ def test_multipart_upload_part_number_out_of_range():
         assert [p['PartNumber'] for p in client.list_parts(**part)['Parts']] == [1, 10000]
     finally:
         client.abort_multipart_upload(**part)
+
+
+@pytest.mark.fails_on_rgw
+@pytest.mark.fails_on_aws # not run on AWS, whose answer is known for x-amz-acl on UploadPart alone, from 2015
+def test_multipart_upload_part_acl_header():
+    # UploadPart and UploadPartCopy take no ACL header: the object's ACL is its
+    # upload's. A part that sends x-amz-acl or an x-amz-grant-* header is
+    # answered 400 InvalidArgument and is not stored, and a part that sends
+    # neither is.
+    # TODO: remove fails_on_rgw when RGW refuses the headers on a part:
+    # https://github.com/jhoblitt/rgw-go/blob/main/docs/ceph-upstream-bugs.md#radosgws-uploadpart-and-uploadpartcopy-take-an-acl-header
+    bucket_name = _create_objects(keys=['source'])
+    client = get_client()
+    user_id = get_main_user_id()
+    key = 'multipart'
+    upload_id = client.create_multipart_upload(Bucket=bucket_name, Key=key, ACL='public-read')['UploadId']
+
+    def upload_part(number):
+        return client.upload_part(Bucket=bucket_name, Key=key, UploadId=upload_id, PartNumber=number, Body='asdf')['ETag']
+
+    def upload_part_copy(number):
+        response = client.upload_part_copy(Bucket=bucket_name, Key=key, UploadId=upload_id, PartNumber=number,
+                                           CopySource={'Bucket': bucket_name, 'Key': 'source'})
+        return response['CopyPartResult']['ETag']
+
+    header_sets = [{'x-amz-acl': acl} for acl in ['private', 'public-read', 'bucket-owner-full-control']]
+    header_sets += [{'x-amz-grant-' + grant: 'id=' + user_id}
+                    for grant in ['read', 'write', 'read-acp', 'write-acp', 'full-control']]
+    for operation, send in [('UploadPart', upload_part), ('UploadPartCopy', upload_part_copy)]:
+        for headers in header_sets:
+            add_headers = (lambda headers=headers, **kwargs: kwargs['params']['headers'].update(headers))
+            client.meta.events.register('before-call.s3.' + operation, add_headers)
+            try:
+                e = assert_raises(ClientError, send, 1)
+            finally:
+                client.meta.events.unregister('before-call.s3.' + operation, add_headers)
+            assert _get_status_and_error_code(e.response) == (400, 'InvalidArgument'), (operation, headers)
+    response = client.list_parts(Bucket=bucket_name, Key=key, UploadId=upload_id)
+    assert response.get('Parts', []) == []
+
+    # each operation's part is stored without the headers. The last part may
+    # be short, so each completes an upload of its own
+    for send in [upload_part, upload_part_copy]:
+        etag = send(1)
+        client.complete_multipart_upload(Bucket=bucket_name, Key=key, UploadId=upload_id,
+                                         MultipartUpload={'Parts': [{'PartNumber': 1, 'ETag': etag}]})
+        grants = client.get_object_acl(Bucket=bucket_name, Key=key)['Grants']
+        assert [g['Permission'] for g in grants if g['Grantee'].get('URI') == 'http://acs.amazonaws.com/groups/global/AllUsers'] == ['READ']
+        upload_id = client.create_multipart_upload(Bucket=bucket_name, Key=key, ACL='public-read')['UploadId']
+    client.abort_multipart_upload(Bucket=bucket_name, Key=key, UploadId=upload_id)
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_allow_null_false_key_absent():
+    # An Allow under Null aws:Referer false asks for the key's presence, so it
+    # does not grant a request that sends no Referer. RGW at v19.2.7 ignores
+    # the condition's value, holds it on the absent key and serves the request, and
+    # v20.2.4 refuses it.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = 'foo'
+    client.put_object(Bucket=bucket_name, Key=key, Body='foo')
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    policy_document = make_json_policy("s3:GetObject", resource, conditions={"Null": {"aws:Referer": "false"}})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    e = assert_raises(ClientError, get_alt_client().get_object, Bucket=bucket_name, Key=key)
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+
+    # the same grant asking for the key's absence serves it
+    policy_document = make_json_policy("s3:GetObject", resource, conditions={"Null": {"aws:Referer": "true"}})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+    assert _get_body(get_alt_client().get_object(Bucket=bucket_name, Key=key)) == 'foo'
