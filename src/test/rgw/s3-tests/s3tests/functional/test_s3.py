@@ -19287,6 +19287,33 @@ def test_multipart_use_cksum_helper_sha1():
     #eof    
 
 @pytest.mark.checksum
+@pytest.mark.fails_on_dbstore
+@pytest.mark.fails_on_rgw
+def test_multipart_crc_composite_without_checksum_type():
+    # An upload created with CRC32 or CRC32C and no checksum type is COMPOSITE on
+    # AWS, and completes with the checksum of its parts' checksums.
+    # TODO: remove fails_on_rgw when https://tracker.ceph.com/issues/79572 is fixed
+    bucket = get_new_bucket()
+    client = get_client()
+    bodies = [b'A' * (5 * 1024 * 1024), b'B' * (5 * 1024 * 1024)]
+    # the checksums of these two parts, and the composite of the two
+    for algorithm, part_cksums, composite in [
+            ('CRC32', ['JRTCyQ==', 'QoZTGg=='], 'R1E++g==-2'),
+            ('CRC32C', ['MDaLrw==', 'TH4EZg=='], 'EV/sAQ==-2')]:
+        key = 'composite-' + algorithm
+        cksum_arg_name = 'Checksum' + algorithm
+        upload_id = client.create_multipart_upload(Bucket=bucket, Key=key, ChecksumAlgorithm=algorithm)['UploadId']
+        parts = []
+        for number, (body, cksum) in enumerate(zip(bodies, part_cksums), start=1):
+            response = client.upload_part(UploadId=upload_id, Bucket=bucket, Key=key, PartNumber=number, Body=body,
+                                          ChecksumAlgorithm=algorithm, **{cksum_arg_name: cksum})
+            parts.append({'ETag': response['ETag'].strip('"'), cksum_arg_name: cksum, 'PartNumber': number})
+        client.complete_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id, MultipartUpload={'Parts': parts},
+                                         **{cksum_arg_name: composite})
+        response = client.get_object(Bucket=bucket, Key=key)
+        assert response['Body'].read() == b''.join(bodies)
+
+@pytest.mark.checksum
 def test_post_object_upload_checksum():
     megabytes = 1024 * 1024
     min_size = 0
