@@ -27048,3 +27048,84 @@ def test_bucket_policy_allow_null_false_key_absent():
     policy_document = make_json_policy("s3:GetObject", resource, conditions={"Null": {"aws:Referer": "true"}})
     client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
     assert _get_body(get_alt_client().get_object(Bucket=bucket_name, Key=key)) == 'foo'
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_content_md5_mismatch():
+    # A Content-MD5 that is another body's is answered 400 BadDigest and the
+    # policy is not stored. RGW compares the header on PutObject, UploadPart
+    # and the lifecycle configuration alone and stores the policy.
+    # TODO: remove fails_on_rgw when RGW compares it on every body it reads:
+    # https://github.com/jhoblitt/rgw-go/blob/main/docs/ceph-upstream-bugs.md#radosgw-holds-no-body-read-by-read_all_input-to-a-signed-content-md5
+    bucket_name = get_new_bucket()
+    client = get_client()
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    policy_document = make_json_policy("s3:GetObject", resource)
+    other = base64.b64encode(hashlib.md5(b'another body').digest()).decode()
+
+    res = _put_raw_subresource(bucket_name, 'policy', policy_document, content_md5=other)
+    assert res.status_code == 400
+    assert ET.fromstring(res.content).findtext('Code') == 'BadDigest'
+    e = assert_raises(ClientError, client.get_bucket_policy, Bucket=bucket_name)
+    assert _get_status_and_error_code(e.response) == (404, 'NoSuchBucketPolicy')
+
+    # under its own digest the same document is stored
+    res = _put_raw_subresource(bucket_name, 'policy', policy_document)
+    assert res.status_code in (200, 204)
+    assert json.loads(client.get_bucket_policy(Bucket=bucket_name)['Policy']) == json.loads(policy_document)
+
+
+@pytest.mark.tagging
+@pytest.mark.fails_on_rgw
+def test_bucket_tagging_content_md5_mismatch():
+    # As test_bucket_policy_content_md5_mismatch, of PutBucketTagging.
+    # TODO: remove fails_on_rgw when RGW compares it on every body it reads:
+    # https://github.com/jhoblitt/rgw-go/blob/main/docs/ceph-upstream-bugs.md#radosgw-holds-no-body-read-by-read_all_input-to-a-signed-content-md5
+    bucket_name = get_new_bucket()
+    client = get_client()
+    body = ('<Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet>'
+            '<Tag><Key>Hello</Key><Value>World</Value></Tag></TagSet></Tagging>')
+    other = base64.b64encode(hashlib.md5(b'another body').digest()).decode()
+
+    res = _put_raw_subresource(bucket_name, 'tagging', body, content_md5=other)
+    assert res.status_code == 400
+    assert ET.fromstring(res.content).findtext('Code') == 'BadDigest'
+    e = assert_raises(ClientError, client.get_bucket_tagging, Bucket=bucket_name)
+    assert _get_status_and_error_code(e.response) == (404, 'NoSuchTagSet')
+
+    # under its own digest the same document is stored
+    res = _put_raw_subresource(bucket_name, 'tagging', body)
+    assert res.status_code in (200, 204)
+    assert client.get_bucket_tagging(Bucket=bucket_name)['TagSet'] == [{'Key': 'Hello', 'Value': 'World'}]
+
+
+@pytest.mark.fails_on_rgw
+def test_multi_object_delete_content_md5_mismatch():
+    # As test_bucket_policy_content_md5_mismatch, of DeleteObjects.
+    # TODO: remove fails_on_rgw when RGW compares it on every body it reads:
+    # https://github.com/jhoblitt/rgw-go/blob/main/docs/ceph-upstream-bugs.md#radosgw-holds-no-body-read-by-read_all_input-to-a-signed-content-md5
+    bucket_name = _create_objects(keys=['foo'])
+    client = get_client()
+    body = '<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Object><Key>foo</Key></Object></Delete>'
+
+    def delete_objects(content):
+        # built and query-signed by hand, since boto3 would send its own digest
+        creds = Credentials(access_key=get_main_aws_access_key(),
+                            secret_key=get_main_aws_secret_key())
+        req = AWSRequest(method='POST', url=get_config_endpoint() + '/' + bucket_name + '?delete')
+        S3SigV4QueryAuth(credentials=creds, service_name='s3',
+                         region_name=get_main_api_name(), expires=100).add_auth(req)
+        content_md5 = base64.b64encode(hashlib.md5(content.encode()).digest()).decode()
+        return requests.post(req.url, data=body, headers={'Content-MD5': content_md5},
+                             verify=get_config_ssl_verify())
+
+    res = delete_objects('another body')
+    assert res.status_code == 400
+    assert ET.fromstring(res.content).findtext('Code') == 'BadDigest'
+    assert _get_keys(client.list_objects(Bucket=bucket_name)) == ['foo']
+
+    # under its own digest the same document deletes the object
+    res = delete_objects(body)
+    assert res.status_code == 200
+    assert _get_keys(client.list_objects(Bucket=bucket_name)) == []
