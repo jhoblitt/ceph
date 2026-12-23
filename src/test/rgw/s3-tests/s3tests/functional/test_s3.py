@@ -26846,11 +26846,11 @@ def test_bucket_policy_deny_multi_delete_existing_tag():
         # the teardown deletes with DeleteObjects, which the policy refuses
         client.delete_bucket_policy(Bucket=bucket_name)
 
-# RGW stores a part under any 32-bit number through v19.2.7 and v20.2.4.
 @pytest.mark.fails_on_rgw
 def test_multipart_upload_part_number_out_of_range():
     # A part is numbered from 1 to 10,000. UploadPart and UploadPartCopy refuse
-    # any other number and store nothing under it.
+    # any other number and store nothing under it. RGW stores a part under any
+    # 32-bit number through v19.2.7 and v20.2.4.
     bucket_name = get_new_bucket()
     client = get_client()
     key = 'foo'
