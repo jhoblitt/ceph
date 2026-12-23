@@ -26942,6 +26942,56 @@ def test_bucket_policy_deny_multi_delete_existing_tag():
         # the teardown deletes with DeleteObjects, which the policy refuses
         client.delete_bucket_policy(Bucket=bucket_name)
 
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.versioning
+@pytest.mark.fails_on_dbstore
+@pytest.mark.fails_on_aws # AWS documents s3:ExistingObjectTag as unsupported for DELETE Object
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_deny_delete_existing_tag_suspended_null_version():
+    # A delete that names no version removes a suspended bucket's null version
+    # for good, whatever version is current. A Deny conditioned on an existing
+    # tag of the null version binds that delete, as it binds one that names null.
+    # TODO: remove fails_on_rgw when RGW reads the tags of the null version too
+    bucket_name = get_new_bucket()
+    client = get_client()
+    keys = ['single', 'multi', 'untagged']
+    for key in keys:
+        tagging = {} if key == 'untagged' else {'Tagging': 'protected=true'}
+        client.put_object(Bucket=bucket_name, Key=key, Body='null', **tagging)
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+    current = {key: client.put_object(Bucket=bucket_name, Key=key, Body='current')['VersionId'] for key in keys}
+    check_configure_versioning_retry(bucket_name, "Suspended", "Suspended")
+    resource = _make_arn_resource("{}/*".format(bucket_name))
+    policy_document = make_json_policy(["s3:DeleteObject", "s3:DeleteObjectVersion"], resource, effect="Deny",
+                                       conditions={"StringEquals": {"s3:ExistingObjectTag/protected": "true"}})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    def answer(key, **version):
+        try:
+            return client.delete_object(Bucket=bucket_name, Key=key, **version)['ResponseMetadata']['HTTPStatusCode']
+        except ClientError as e:
+            return _get_status_and_error_code(e.response)
+
+    try:
+        answers = {'named null': answer('single', VersionId='null')}
+        answers['single'] = answer('single')
+        response = client.delete_objects(Bucket=bucket_name, Delete={'Objects': [{'Key': 'multi'}]})
+        answers['multi'] = [err['Code'] for err in response.get('Errors', [])]
+        answers['untagged'] = answer('untagged')
+        assert answers == {'named null': (403, 'AccessDenied'), 'single': (403, 'AccessDenied'),
+                           'multi': ['AccessDenied'], 'untagged': 204}
+
+        for key in ['single', 'multi']:
+            assert _get_body(client.get_object(Bucket=bucket_name, Key=key, VersionId='null')) == 'null'
+            assert _get_body(client.get_object(Bucket=bucket_name, Key=key)) == 'current'
+        response = client.list_object_versions(Bucket=bucket_name, Prefix='untagged')
+        assert [v['VersionId'] for v in response['Versions']] == [current['untagged']]
+        assert [m['VersionId'] for m in response['DeleteMarkers']] == ['null']
+    finally:
+        # the teardown deletes with DeleteObjects, which the policy refuses
+        client.delete_bucket_policy(Bucket=bucket_name)
+
 @pytest.mark.fails_on_rgw
 def test_multipart_upload_part_number_out_of_range():
     # A part is numbered from 1 to 10,000. UploadPart and UploadPartCopy refuse
