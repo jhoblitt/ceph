@@ -11940,6 +11940,70 @@ def test_lifecycle_transition_adds_no_default_retention():
 
     client.delete_object(Bucket=bucket_name, Key=key, VersionId=version_id)
 
+@pytest.mark.lifecycle
+@pytest.mark.lifecycle_expiration
+@pytest.mark.versioning
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_lifecycle_expiration_version_tagged_later():
+    # The test harness for lifecycle is configured to treat days as 10 second intervals.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+    # one version each of two keys, the second tagged by its version id later
+    ids = {}
+    for key in ['plain', 'tagged']:
+        ids[key] = client.put_object(Bucket=bucket_name, Key=key, Body=key)['VersionId']
+    client.put_object_tagging(Bucket=bucket_name, Key='tagged', VersionId=ids['tagged'],
+                              Tagging={'TagSet': [{'Key': 'written', 'Value': 'later'}]})
+
+    client.put_bucket_lifecycle_configuration(Bucket=bucket_name, LifecycleConfiguration={'Rules': [
+        {'ID': 'rule1', 'Filter': {'Prefix': ''}, 'Status': 'Enabled', 'Expiration': {'Days': 1}},
+    ]})
+
+    lc_interval = get_lc_debug_interval()
+    time.sleep(4*lc_interval)
+
+    # each key has a delete marker over the version it had
+    response = client.list_object_versions(Bucket=bucket_name)
+    assert {m['Key']: m['IsLatest'] for m in response.get('DeleteMarkers', [])} == {key: True for key in ids}
+    assert {v['Key']: v['VersionId'] for v in response['Versions']} == ids
+
+@pytest.mark.lifecycle
+@pytest.mark.lifecycle_transition
+@pytest.mark.versioning
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_rgw
+def test_lifecycle_transition_version_tagged_later():
+    # The test harness for lifecycle is configured to treat days as 10 second intervals.
+    sc = configured_storage_classes()
+    if len(sc) < 2:
+        pytest.skip('requires 2 or more storage classes')
+    target_sc = sc[1]
+
+    bucket_name = get_new_bucket()
+    client = get_client()
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+    # one version each of two keys, the second tagged by its version id later
+    ids = {}
+    for key in ['plain', 'tagged']:
+        ids[key] = client.put_object(Bucket=bucket_name, Key=key, Body=key)['VersionId']
+    client.put_object_tagging(Bucket=bucket_name, Key='tagged', VersionId=ids['tagged'],
+                              Tagging={'TagSet': [{'Key': 'written', 'Value': 'later'}]})
+
+    client.put_bucket_lifecycle_configuration(Bucket=bucket_name, LifecycleConfiguration={'Rules': [
+        {'ID': 'rule1', 'Filter': {'Prefix': ''}, 'Status': 'Enabled', 'Transitions': [{'Days': 1, 'StorageClass': target_sc}]},
+    ]})
+
+    lc_interval = get_lc_debug_interval()
+    time.sleep(4*lc_interval)
+
+    versions = client.list_object_versions(Bucket=bucket_name)['Versions']
+    expected = {key: (version_id, target_sc, True) for key, version_id in ids.items()}
+    assert {v['Key']: (v['VersionId'], v['StorageClass'], v['IsLatest']) for v in versions} == expected
+    tagging = client.get_object_tagging(Bucket=bucket_name, Key='tagged', VersionId=ids['tagged'])
+    assert tagging['TagSet'] == [{'Key': 'written', 'Value': 'later'}]
+
 def verify_object(client, bucket, key, content=None, sc=None):
     response = client.get_object(Bucket=bucket, Key=key)
 
