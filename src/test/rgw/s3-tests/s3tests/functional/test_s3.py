@@ -17661,6 +17661,19 @@ def test_get_undefined_public_block():
 
     assert response_code == 'NoSuchPublicAccessBlockConfiguration'
 
+@pytest.mark.fails_on_rgw
+def test_get_bucket_replication_not_configured():
+    # A bucket nobody gave a replication configuration has none to get, and S3
+    # says so with an error. RGW answers 200 with an empty configuration.
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    e = assert_raises(ClientError, client.get_bucket_replication, Bucket=bucket_name)
+
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 404
+    assert error_code == 'ReplicationConfigurationNotFoundError'
+
 def test_get_public_block_deny_bucket_policy():
     bucket_name = get_new_bucket()
     client = get_client()
