@@ -1186,6 +1186,55 @@ def test_sigv2_presigned_upload_part_with_upload_id_packed_into_part_number():
     assert(client.get_object(Bucket=bucket, Key='key')['Body'].read() == b'part')
 
 @pytest.mark.auth_aws2
+@pytest.mark.fails_on_rgw
+def test_sigv2_policy_behind_admin_subresource():
+    # SigV2 signs the policy sub-resource, but RGW's canonical resource leaves
+    # it out when one of eight other names, its admin API's sub-resources,
+    # stands before it in the query, while the bucket's handler serves policy
+    # wherever it stands. So a signature over the bucket alone covers a GET of
+    # its policy. It has to be refused, and the signature HmacV1Auth makes,
+    # which names policy, taken.
+    bucket = get_new_bucket()
+    policy = ('{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*",'
+              '"Action":"s3:GetBucketLocation","Resource":"arn:aws:s3:::' + bucket + '"}]}')
+    get_client().put_bucket_policy(Bucket=bucket, Policy=policy)
+    signer = HmacV1Auth(credentials=Credentials(access_key=get_main_aws_access_key(),
+                                                secret_key=get_main_aws_secret_key()))
+
+    def get(route, query, resource):
+        # the answer to a GET of query with a signature over resource
+        url = get_config_endpoint() + '/' + bucket + '?' + query
+        headers = {}
+        if route == 'header':
+            headers['Date'] = formatdate(usegmt=True)
+            signature = signer.sign_string('GET\n\n\n' + headers['Date'] + '\n' + resource)
+            headers['Authorization'] = 'AWS ' + get_main_aws_access_key() + ':' + signature
+        else:
+            expires = str(int(time.time()) + 3600)
+            signature = signer.sign_string('GET\n\n\n' + expires + '\n' + resource)
+            url += '&' + urlencode({'AWSAccessKeyId': get_main_aws_access_key(), 'Expires': expires,
+                                    'Signature': signature})
+        resp = requests.get(url, headers=headers, verify=get_config_ssl_verify())
+        if resp.status_code != 200:
+            return resp.status_code, ET.fromstring(resp.content).findtext('Code')
+        return resp.status_code, resp.text
+
+    unsigned, signed = '/' + bucket, '/' + bucket + '?policy'
+    refused = (403, 'SignatureDoesNotMatch')
+    wrong = {}
+    for route in ('header', 'presigned'):
+        assert get(route, 'policy', signed) == (200, policy), route
+        assert get(route, 'policy', unsigned) == refused, route
+        for name in ('subuser', 'key', 'caps', 'index', 'quota', 'list', 'object', 'sync'):
+            assert get(route, 'policy&' + name, signed) == (200, policy), (route, name)
+            for resource, want in ((unsigned, refused), (signed, (200, policy))):
+                answer = get(route, name + '&policy', resource)
+                if answer != want:
+                    wrong[route, name, resource] = answer
+    # every query is sent before any is judged, so a failure names them all
+    assert wrong == {}
+
+@pytest.mark.auth_aws2
 def test_sigv2_header_put_unsigned_meta_in_query():
     # A SigV2 request signed in its Authorization header signs no query
     # parameter but the sub-resources, yet RGW's PutObject merges the query's
