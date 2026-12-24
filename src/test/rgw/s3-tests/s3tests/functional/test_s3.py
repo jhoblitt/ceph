@@ -27428,3 +27428,146 @@ def test_subuser_read_access_creates_no_bucket():
     # the user's own key creates it
     client.create_bucket(Bucket=refused_name)
     assert refused_name in get_buckets_list(subuser_client, refused_name)
+
+
+@pytest.mark.fails_on_rgw
+def test_post_object_suspended_user():
+    # A form signed with the key of a suspended user is refused, though the
+    # bucket's policy lets everyone write. RGW checks the suspension before it
+    # knows who signed the form, and stores the file. The conf names the key in
+    # [s3 main], and the test skips without it.
+    import configparser
+    cfg = configparser.RawConfigParser()
+    cfg.read(os.environ['S3TEST_CONF'])
+    access_key = cfg.get('s3 main', 'suspended_access_key', fallback=None)
+    secret_key = cfg.get('s3 main', 'suspended_secret_key', fallback=None)
+    if not access_key or not secret_key:
+        pytest.skip('[s3 main] names no suspended_access_key and suspended_secret_key')
+
+    bucket_name = get_new_bucket()
+    client = get_client()
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    client.put_bucket_policy(Bucket=bucket_name, Policy=make_json_policy("s3:PutObject", resource))
+
+    expires = datetime.datetime.now(pytz.utc) + datetime.timedelta(seconds=+6000)
+    document = {"expiration": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "conditions": [{"bucket": bucket_name}, ["starts-with", "$key", ""]]}
+    policy = base64.b64encode(json.dumps(document).encode())
+    for name, signer_key, signer_secret, status in (
+            ('alt.txt', get_alt_aws_access_key(), get_alt_aws_secret_key(), 204),
+            ('suspended.txt', access_key, secret_key, 403)):
+        signature = base64.b64encode(hmac.new(signer_secret.encode(), policy, hashlib.sha1).digest())
+        payload = OrderedDict([("key", name), ("AWSAccessKeyId", signer_key), ("signature", signature),
+                               ("policy", policy), ('file', ('bar'))])
+        r = requests.post(_get_post_url(bucket_name), files=payload, verify=get_config_ssl_verify())
+        assert r.status_code == status, name
+    assert ET.fromstring(r.content).find('Code').text == 'UserSuspended'
+    assert _get_keys(client.list_objects(Bucket=bucket_name)) == ['alt.txt']
+
+
+@pytest.mark.fails_on_rgw
+def test_post_object_block_public_acls():
+    # BlockPublicAcls refuses a form whose acl field is public, as it refuses a
+    # PutObject with that ACL, and takes a private one. RGW does not check the
+    # block for a form.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_public_access_block(Bucket=bucket_name, PublicAccessBlockConfiguration={
+        'BlockPublicAcls': True, 'IgnorePublicAcls': False, 'BlockPublicPolicy': False, 'RestrictPublicBuckets': False})
+
+    expires = datetime.datetime.now(pytz.utc) + datetime.timedelta(seconds=+6000)
+    document = {"expiration": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "conditions": [{"bucket": bucket_name}, ["starts-with", "$key", ""], ["starts-with", "$acl", ""]]}
+    policy = base64.b64encode(json.dumps(document).encode())
+    signature = base64.b64encode(hmac.new(get_main_aws_secret_key().encode(), policy, hashlib.sha1).digest())
+    answers = {}
+    for acl in ('private', 'public-read', 'public-read-write', 'authenticated-read'):
+        payload = OrderedDict([("key", acl), ("acl", acl), ("AWSAccessKeyId", get_main_aws_access_key()),
+                               ("signature", signature), ("policy", policy), ('file', ('bar'))])
+        r = requests.post(_get_post_url(bucket_name), files=payload, verify=get_config_ssl_verify())
+        answers[acl] = r.status_code
+    assert answers == {'private': 204, 'public-read': 403, 'public-read-write': 403, 'authenticated-read': 403}
+    assert _get_keys(client.list_objects(Bucket=bucket_name)) == ['private']
+
+
+def test_post_object_key_condition_filename():
+    # A condition on $key is checked against the key with ${filename} replaced
+    # by the file's name, the key the object is stored under.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    expires = datetime.datetime.now(pytz.utc) + datetime.timedelta(seconds=+6000)
+    for condition, status in (
+            (["eq", "$key", "uploads/cat.jpg"], 204),
+            (["starts-with", "$key", "uploads/"], 204),
+            (["eq", "$key", "uploads/${filename}"], 403),
+            (["starts-with", "$key", "uploads/$"], 403),
+            (["eq", "$key", "uploads/dog.jpg"], 403)):
+        document = {"expiration": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "conditions": [{"bucket": bucket_name}, condition]}
+        policy = base64.b64encode(json.dumps(document).encode())
+        signature = base64.b64encode(hmac.new(get_main_aws_secret_key().encode(), policy, hashlib.sha1).digest())
+        payload = OrderedDict([("key", "uploads/${filename}"), ("AWSAccessKeyId", get_main_aws_access_key()),
+                               ("signature", signature), ("policy", policy), ('file', ('cat.jpg', 'bar'))])
+        r = requests.post(_get_post_url(bucket_name), files=payload, verify=get_config_ssl_verify())
+        assert r.status_code == status, condition
+        stored = ['uploads/cat.jpg'] if status == 204 else []
+        assert _get_keys(client.list_objects(Bucket=bucket_name)) == stored, condition
+        client.delete_object(Bucket=bucket_name, Key='uploads/cat.jpg')
+
+
+@pytest.mark.fails_on_rgw
+def test_post_object_encryption_field_case():
+    # A form that asks for encryption gets it or is refused, in whatever case it
+    # writes the field's name. RGW finds the field in lower case alone, and
+    # stores the file in the clear for a name in any other.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    expires = datetime.datetime.now(pytz.utc) + datetime.timedelta(seconds=+6000)
+    document = {"expiration": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "conditions": [{"bucket": bucket_name}, ["starts-with", "$key", ""],
+                               {"x-amz-server-side-encryption": "AES256"}]}
+    policy = base64.b64encode(json.dumps(document).encode())
+    signature = base64.b64encode(hmac.new(get_main_aws_secret_key().encode(), policy, hashlib.sha1).digest())
+    for field in ('X-Amz-Server-Side-Encryption', 'x-amz-server-side-Encryption'):
+        payload = OrderedDict([("key", "foo.txt"), (field, "AES256"), ("AWSAccessKeyId", get_main_aws_access_key()),
+                               ("signature", signature), ("policy", policy), ('file', ('bar'))])
+        r = requests.post(_get_post_url(bucket_name), files=payload, verify=get_config_ssl_verify())
+        if r.status_code == 204:
+            response = client.head_object(Bucket=bucket_name, Key='foo.txt')
+            assert response.get('ServerSideEncryption') == 'AES256', field
+        else:
+            assert _get_keys(client.list_objects(Bucket=bucket_name)) == [], field
+
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_post_object_bucket_policy_deny_resource_tag():
+    # A Deny of s3:PutObject on a tag of the bucket refuses a form's upload as it
+    # refuses a PutObject. RGW judges the form without the bucket's tags.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    client.put_bucket_policy(Bucket=bucket_name, Policy=make_json_policy(
+        "s3:PutObject", resource, effect="Deny", conditions={"StringEquals": {"s3:ResourceTag/frozen": "true"}}))
+
+    expires = datetime.datetime.now(pytz.utc) + datetime.timedelta(seconds=+6000)
+    document = {"expiration": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "conditions": [{"bucket": bucket_name}, ["starts-with", "$key", ""]]}
+    policy = base64.b64encode(json.dumps(document).encode())
+    signature = base64.b64encode(hmac.new(get_main_aws_secret_key().encode(), policy, hashlib.sha1).digest())
+
+    def post(key):
+        payload = OrderedDict([("key", key), ("AWSAccessKeyId", get_main_aws_access_key()),
+                               ("signature", signature), ("policy", policy), ('file', ('bar'))])
+        return requests.post(_get_post_url(bucket_name), files=payload, verify=get_config_ssl_verify()).status_code
+
+    client.put_bucket_tagging(Bucket=bucket_name, Tagging={'TagSet': [{'Key': 'frozen', 'Value': 'false'}]})
+    client.put_object(Bucket=bucket_name, Key='put-before', Body='bar')
+    assert post('post-before') == 204
+
+    client.put_bucket_tagging(Bucket=bucket_name, Tagging={'TagSet': [{'Key': 'frozen', 'Value': 'true'}]})
+    e = assert_raises(ClientError, client.put_object, Bucket=bucket_name, Key='put-after', Body='bar')
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+    assert post('post-after') == 403
+    assert _get_keys(client.list_objects(Bucket=bucket_name)) == ['post-before', 'put-before']
