@@ -24862,6 +24862,35 @@ def test_put_bucket_ownership_object_writer():
     _test_object_ownership_object_writer(get_alt_client(), bucket, bucket_owner)
 
 @pytest.mark.object_ownership
+@pytest.mark.fails_on_dbstore
+def test_list_multipart_upload_initiator_bucket_owner_owned():
+    # an upload whose object the bucket owner will own is still listed under
+    # the user who initiated it
+    client = get_client()
+    bucket_owner = (get_main_user_id(), get_main_display_name())
+    alt_client = get_alt_client()
+    alt_user = (get_alt_user_id(), get_alt_display_name())
+
+    for ownership, args in [('BucketOwnerEnforced', {}),
+                            ('BucketOwnerPreferred', {'ACL': 'bucket-owner-full-control'})]:
+        bucket = get_new_bucket_name()
+        client.create_bucket(Bucket=bucket, ObjectOwnership=ownership)
+        assert ownership == get_bucket_ownership(client, bucket)
+        client.put_bucket_policy(Bucket=bucket, Policy=public_bucket_policy(bucket))
+
+        key = 'initiated-by-alt'
+        upload_id = alt_client.create_multipart_upload(Bucket=bucket, Key=key, **args)['UploadId']
+        assert bucket_owner == get_multipart_acl_owner(client, bucket, key, upload_id)
+
+        for lister in (client, alt_client):
+            uploads = lister.list_multipart_uploads(Bucket=bucket)['Uploads']
+            assert [upload_id] == [u['UploadId'] for u in uploads]
+            initiator = uploads[0]['Initiator']
+            assert alt_user == (initiator['ID'], initiator['DisplayName'])
+
+        client.abort_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id)
+
+@pytest.mark.object_ownership
 def test_bucket_create_delete_bucket_ownership():
     client = get_client()
     bucket_owner = (get_main_user_id(), get_main_display_name())
