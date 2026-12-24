@@ -815,6 +815,88 @@ def test_sigv4_trailer_list_whitespace_checksum():
 @pytest.mark.auth_aws4
 @pytest.mark.checksum
 @pytest.mark.fails_on_rgw
+def test_sigv4_unsigned_trailer_line_ends_in_lf_crlf():
+    # S3's format for a trailer has an optional LF before the CRLF that ends its
+    # line, and minio-go sends it. The LF is no part of the value, so a right
+    # checksum is stored and a wrong one refused, with nothing stored. RGW keeps
+    # the LF in the value, which then matches no checksum.
+    bucket = get_new_bucket()
+    client = get_client()
+    signer = _get_s3sigv4_signer()
+    signer.payload = lambda request: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER'
+
+    def put(key, crc32, end):
+        body = ('b\r\nhello world\r\n0\r\nx-amz-checksum-crc32:' + crc32 + end + '\r\n').encode()
+        req = AWSRequest(method='PUT', url=get_config_endpoint() + '/' + bucket + '/' + key, data=body,
+                         headers={'Content-Encoding': 'aws-chunked',
+                                  'X-Amz-Decoded-Content-Length': '11',
+                                  'X-Amz-Sdk-Checksum-Algorithm': 'CRC32',
+                                  'X-Amz-Trailer': 'x-amz-checksum-crc32'})
+        signer.add_auth(req)
+        resp = requests.put(req.url, headers=dict(req.headers), data=body, verify=get_config_ssl_verify())
+        code = ET.fromstring(resp.content).findtext('Code') if resp.content else None
+        return resp.status_code, code
+
+    assert put('crlf', 'DUoRhQ==', '\r\n') == (200, None)
+    assert put('right', 'DUoRhQ==', '\n\r\n') == (200, None)
+    assert client.get_object(Bucket=bucket, Key='right')['Body'].read() == b'hello world'
+    assert put('wrong', 'AAAAAA==', '\n\r\n') == (400, 'BadDigest')
+    e = assert_raises(ClientError, client.head_object, Bucket=bucket, Key='wrong')
+    assert _get_status(e.response) == 404
+
+@pytest.mark.auth_aws4
+@pytest.mark.checksum
+@pytest.mark.fails_on_rgw
+def test_sigv4_signed_trailer_line_ends_in_lf_crlf():
+    # S3's format for a trailer has an optional LF before the CRLF that ends its
+    # line, and minio-go sends it. The trailer signature covers the name, a colon,
+    # the value and one LF whether that LF is sent or not. RGW keeps the LF in the
+    # value and adds another, so it computes another signature.
+    import hashlib
+    bucket = get_new_bucket()
+    client = get_client()
+    signer = _get_s3sigv4_signer()
+    signer.payload = lambda request: 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER'
+
+    def put(key, crc32, end):
+        def sha256(data):
+            return hashlib.sha256(data).hexdigest()
+
+        def frame(first, final, trailer):
+            return ('b\x3bchunk-signature=' + first + '\r\nhello world\r\n0\x3bchunk-signature=' + final + '\r\n'
+                    'x-amz-checksum-crc32:' + crc32 + end + 'x-amz-trailer-signature:' + trailer + '\r\n\r\n').encode()
+
+        # the request is signed over the length of a body whose signatures chain
+        # from the request's own
+        req = AWSRequest(method='PUT', url=get_config_endpoint() + '/' + bucket + '/' + key,
+                         headers={'Content-Encoding': 'aws-chunked',
+                                  'Content-Length': str(len(frame('0' * 64, '0' * 64, '0' * 64))),
+                                  'X-Amz-Decoded-Content-Length': '11',
+                                  'X-Amz-Sdk-Checksum-Algorithm': 'CRC32',
+                                  'X-Amz-Trailer': 'x-amz-checksum-crc32'})
+        signer.add_auth(req)
+
+        def sign(algorithm, previous, *hashes):
+            return signer.signature('\n'.join([algorithm, req.context['timestamp'], signer.credential_scope(req), previous, *hashes]), req)
+
+        seed = req.headers['Authorization'].rsplit('Signature=', 1)[1]
+        first = sign('AWS4-HMAC-SHA256-PAYLOAD', seed, sha256(b''), sha256(b'hello world'))
+        final = sign('AWS4-HMAC-SHA256-PAYLOAD', first, sha256(b''), sha256(b''))
+        trailer = sign('AWS4-HMAC-SHA256-TRAILER', final, sha256(('x-amz-checksum-crc32:' + crc32 + '\n').encode()))
+        resp = requests.put(req.url, headers=dict(req.headers), data=frame(first, final, trailer), verify=get_config_ssl_verify())
+        code = ET.fromstring(resp.content).findtext('Code') if resp.content else None
+        return resp.status_code, code
+
+    assert put('crlf', 'DUoRhQ==', '\r\n') == (200, None)
+    assert put('right', 'DUoRhQ==', '\n\r\n') == (200, None)
+    assert client.get_object(Bucket=bucket, Key='right')['Body'].read() == b'hello world'
+    assert put('wrong', 'AAAAAA==', '\n\r\n') == (400, 'BadDigest')
+    e = assert_raises(ClientError, client.head_object, Bucket=bucket, Key='wrong')
+    assert _get_status(e.response) == 404
+
+@pytest.mark.auth_aws4
+@pytest.mark.checksum
+@pytest.mark.fails_on_rgw
 def test_sigv4_trailer_list_repeated_header_refused():
     # HTTP reads two X-Amz-Trailer headers as one list, while the signature
     # here covers the last alone. Serving the request would either drop the
