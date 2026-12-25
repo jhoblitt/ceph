@@ -27648,3 +27648,45 @@ def test_object_delete_beside_put_object_tagging():
         e = assert_raises(ClientError, client.head_object, Bucket=bucket_name, Key=key)
         assert _get_status(e.response) == 404
     assert _get_keys(client.list_objects(Bucket=bucket_name)) == []
+
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_deny_resource_tag_multipart():
+    # A Deny of s3:PutObject on a tag of the bucket refuses the creation and the
+    # completion of a multipart upload as it refuses a PutObject. RGW judges both
+    # without the bucket's tags, and stores the object of a part put before the Deny.
+    client = get_client()
+    alt_client = get_alt_client()
+
+    def answer(call, **params):
+        try:
+            return call(**params)['ResponseMetadata']['HTTPStatusCode']
+        except ClientError as e:
+            return _get_status_and_error_code(e.response)
+
+    denied = (403, 'AccessDenied')
+    for value, want, stored in (('true', denied, []), ('false', 200, ['put', 'upload'])):
+        bucket_name = get_new_bucket()
+        client.put_bucket_tagging(Bucket=bucket_name, Tagging={'TagSet': [{'Key': 'frozen', 'Value': value}]})
+        resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+        allow = Statement("s3:PutObject", resource)
+        client.put_bucket_policy(Bucket=bucket_name, Policy=Policy().add_statement(allow).to_json())
+        try:
+            upload_id = alt_client.create_multipart_upload(Bucket=bucket_name, Key='upload')['UploadId']
+            part = alt_client.upload_part(Bucket=bucket_name, Key='upload', UploadId=upload_id, PartNumber=1, Body='bar')
+
+            deny = Statement("s3:PutObject", resource, effect="Deny", condition={"StringEquals": {"s3:ResourceTag/frozen": "true"}})
+            client.put_bucket_policy(Bucket=bucket_name, Policy=Policy().add_statement(allow).add_statement(deny).to_json())
+            answers = {
+                'PutObject': answer(alt_client.put_object, Bucket=bucket_name, Key='put', Body='bar'),
+                'CreateMultipartUpload': answer(alt_client.create_multipart_upload, Bucket=bucket_name, Key='new'),
+                'CompleteMultipartUpload': answer(alt_client.complete_multipart_upload, Bucket=bucket_name, Key='upload', UploadId=upload_id,
+                                                  MultipartUpload={'Parts': [{'ETag': part['ETag'], 'PartNumber': 1}]}),
+            }
+            keys = _get_keys(client.list_objects(Bucket=bucket_name))
+        finally:
+            for upload in client.list_multipart_uploads(Bucket=bucket_name).get('Uploads', []):
+                client.abort_multipart_upload(Bucket=bucket_name, Key=upload['Key'], UploadId=upload['UploadId'])
+        assert (answers, keys) == (dict.fromkeys(answers, want), stored), 'frozen={}'.format(value)
