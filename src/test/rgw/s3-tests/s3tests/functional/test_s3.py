@@ -6892,6 +6892,49 @@ def test_multipart_upload_resend_part():
     _check_upload_multipart_resend(bucket_name, key, objlen, [0,1,2,3,4,5])
 
 @pytest.mark.fails_on_dbstore
+def test_multipart_upload_skipped_part_numbers():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = 'mymultipart'
+    part_size = 5 * 1024 * 1024
+    upload_id = client.create_multipart_upload(Bucket=bucket_name, Key=key)['UploadId']
+    data = ''
+    parts = []
+    for num, char in [(1, 'a'), (2, 'b'), (4, 'c'), (5, 'd'), (7, 'e')]:
+        response = client.upload_part(Bucket=bucket_name, Key=key, UploadId=upload_id, PartNumber=num, Body=char * part_size)
+        parts.append({'ETag': response['ETag'].strip('"'), 'PartNumber': num})
+        data += char * part_size
+    client.complete_multipart_upload(Bucket=bucket_name, Key=key, UploadId=upload_id, MultipartUpload={'Parts': parts})
+
+    body = _get_body(client.get_object(Bucket=bucket_name, Key=key))
+    assert len(body) == len(data)
+    assert body == data
+    _check_content_using_range(key, bucket_name, data, 3000000)
+
+@pytest.mark.fails_on_dbstore
+def test_multipart_upload_resend_first_part_skipped_part_numbers():
+    # the parts after a gap are found although the first part's current upload
+    # is not its first
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = 'mymultipart'
+    part_size = 5 * 1024 * 1024
+    upload_id = client.create_multipart_upload(Bucket=bucket_name, Key=key)['UploadId']
+    client.upload_part(Bucket=bucket_name, Key=key, UploadId=upload_id, PartNumber=1, Body='-' * part_size)
+    data = ''
+    parts = []
+    for num, char in [(1, 'a'), (2, 'b'), (4, 'c'), (5, 'd'), (7, 'e')]:
+        response = client.upload_part(Bucket=bucket_name, Key=key, UploadId=upload_id, PartNumber=num, Body=char * part_size)
+        parts.append({'ETag': response['ETag'].strip('"'), 'PartNumber': num})
+        data += char * part_size
+    client.complete_multipart_upload(Bucket=bucket_name, Key=key, UploadId=upload_id, MultipartUpload={'Parts': parts})
+
+    body = _get_body(client.get_object(Bucket=bucket_name, Key=key))
+    assert len(body) == len(data)
+    assert body == data
+    _check_content_using_range(key, bucket_name, data, 3000000)
+
+@pytest.mark.fails_on_dbstore
 def test_multipart_upload_resend_complete():
     bucket_name = get_new_bucket()
     key="mymultipart"
