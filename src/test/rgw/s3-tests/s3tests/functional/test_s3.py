@@ -27604,3 +27604,47 @@ def test_post_object_bucket_policy_deny_resource_tag():
     assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
     assert post('post-after') == 403
     assert _get_keys(client.list_objects(Bucket=bucket_name)) == ['post-before', 'put-before']
+
+
+@pytest.mark.tagging
+def test_object_delete_beside_put_object_tagging():
+    # Tags do not replace an object, so a DELETE that a write of its tags
+    # overlaps removes it all the same. No order of the two requests leaves the
+    # object behind a DELETE that was answered 204.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    for i in range(50):
+        key = 'k{}'.format(i)
+        client.put_object(Bucket=bucket_name, Key=key, Body='bar')
+        tagged, deleted, unexpected = threading.Event(), threading.Event(), []
+
+        def tag():
+            n = 0
+            try:
+                while not deleted.is_set():
+                    n += 1
+                    try:
+                        client.put_object_tagging(Bucket=bucket_name, Key=key,
+                                                  Tagging={'TagSet': [{'Key': 'n', 'Value': str(n)}]})
+                    except ClientError as e:
+                        if _get_status_and_error_code(e.response) != (404, 'NoSuchKey') and _get_status(e.response) != 409:
+                            raise
+                    tagged.set()
+            except Exception as e:
+                unexpected.append(e)
+            finally:
+                tagged.set()
+
+        thr = threading.Thread(target = tag)
+        thr.start()
+        try:
+            assert tagged.wait(timeout=120), 'no write of the tags ended'
+            response = client.delete_object(Bucket=bucket_name, Key=key)
+        finally:
+            deleted.set()
+            thr.join()
+        assert unexpected == []
+        assert response['ResponseMetadata']['HTTPStatusCode'] == 204
+        e = assert_raises(ClientError, client.head_object, Bucket=bucket_name, Key=key)
+        assert _get_status(e.response) == 404
+    assert _get_keys(client.list_objects(Bucket=bucket_name)) == []
