@@ -27895,3 +27895,67 @@ def test_bucket_policy_existing_tag_multipart_version_id():
             for upload in client.list_multipart_uploads(Bucket=bucket_name).get('Uploads', []):
                 client.abort_multipart_upload(Bucket=bucket_name, Key=upload['Key'], UploadId=upload['UploadId'])
     assert answers == dict.fromkeys(answers, [(403, 'AccessDenied')] * 4)
+
+
+@pytest.mark.fails_on_rgw
+def test_bucket_recreate_object_lock_added():
+    # A bucket created without object lock does not have it for being created
+    # again with it, so the second request must not be answered as if it had.
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+
+    client.create_bucket(Bucket=bucket_name)
+    e = assert_raises(ClientError, client.create_bucket, Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 409
+    assert error_code == 'BucketAlreadyExists'
+
+    e = assert_raises(ClientError, client.get_object_lock_configuration, Bucket=bucket_name)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 404
+    assert error_code == 'ObjectLockConfigurationNotFoundError'
+
+
+@pytest.mark.fails_on_rgw
+def test_bucket_recreate_object_lock_left_out():
+    # A bucket that has object lock is another bucket than the one a request
+    # without it asks for.
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    for params in ({}, {'ObjectLockEnabledForBucket': False}):
+        e = assert_raises(ClientError, client.create_bucket, Bucket=bucket_name, **params)
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 409
+        assert error_code == 'BucketAlreadyExists'
+
+    response = client.get_object_lock_configuration(Bucket=bucket_name)
+    assert response['ObjectLockConfiguration']['ObjectLockEnabled'] == 'Enabled'
+    assert client.get_bucket_versioning(Bucket=bucket_name)['Status'] == 'Enabled'
+
+
+def test_bucket_recreate_object_lock_alike():
+    # aws answers 409 BucketAlreadyOwnedByYou in every region but us-east-1.
+    client = get_client()
+
+    for params in ({}, {'ObjectLockEnabledForBucket': True}):
+        bucket_name = get_new_bucket_name()
+        client.create_bucket(Bucket=bucket_name, **params)
+        client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+        response = client.create_bucket(Bucket=bucket_name, **params)
+        assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+        assert _get_body(client.get_object(Bucket=bucket_name, Key='foo')) == 'bar'
+
+
+def test_bucket_create_configuration_without_location():
+    # LocationConstraint is optional in a CreateBucketConfiguration.
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+
+    bodies = []
+    client.meta.events.register('before-call.s3.CreateBucket', lambda params, **kwargs: bodies.append(params['body']))
+    client.create_bucket(Bucket=bucket_name, CreateBucketConfiguration={})
+    assert b'CreateBucketConfiguration' in bodies[0]
+    assert b'LocationConstraint' not in bodies[0]
+    client.head_bucket(Bucket=bucket_name)
