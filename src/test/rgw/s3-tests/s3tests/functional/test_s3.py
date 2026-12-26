@@ -26910,6 +26910,59 @@ def test_bucket_policy_deny_version_id():
         client.delete_bucket_policy(Bucket=bucket_name)
     assert _get_body(client.get_object(Bucket=bucket_name, Key='foo', VersionId=v1)) == 'one'
 
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_object_presigned_get_signature_moved_to_header():
+    # A presigned URL's signature, taken out of the query and sent in an
+    # Authorization header, is over the same string and needs no secret. S3
+    # takes one authentication mechanism in a request, so it refuses it. RGW
+    # reads the header alone, so it serves the URL after it expired, and it
+    # sets no s3:authType, so the Deny below applies to no request there.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='foo', Body='foo')
+
+    def presigned(expires):
+        return client.generate_presigned_url(ClientMethod='get_object', Params={'Bucket': bucket_name, 'Key': 'foo'},
+                                             ExpiresIn=expires, HttpMethod='GET')
+
+    def status_as_sent(url):
+        return requests.get(url, verify=get_config_ssl_verify()).status_code
+
+    def assert_refused_moved(url):
+        base, query = url.split('?', 1)
+        params = {k: unquote_plus(v) for k, v in (p.split('=', 1) for p in query.split('&'))}
+        kept = '&'.join(p for p in query.split('&') if not p.startswith('X-Amz-Signature='))
+        r = requests.get(base + '?' + kept, verify=get_config_ssl_verify(), headers={
+            'Date': params['X-Amz-Date'],
+            'Authorization': '{} Credential={}, SignedHeaders={}, Signature={}'.format(
+                params['X-Amz-Algorithm'], params['X-Amz-Credential'], params['X-Amz-SignedHeaders'],
+                params['X-Amz-Signature'])})
+        assert r.status_code == 400
+        assert '<Code>InvalidArgument</Code>' in r.text
+
+    url = presigned(5)
+    assert status_as_sent(url) == 200
+    time.sleep(7)
+    assert status_as_sent(url) == 403
+    assert_refused_moved(url)
+
+    client.put_bucket_policy(Bucket=bucket_name, Policy=json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Deny",
+            "Principal": "*",
+            "Action": "s3:GetObject",
+            "Resource": "arn:aws:s3:::{}/*".format(bucket_name),
+            "Condition": {"StringEquals": {"s3:authType": "REST-QUERY-STRING"}}
+        }]
+    }))
+    url = presigned(1000)
+    assert status_as_sent(url) == 403
+    assert_refused_moved(url)
+    assert _get_body(client.get_object(Bucket=bucket_name, Key='foo')) == 'foo'
+
 
 @pytest.mark.bucket_policy
 @pytest.mark.fails_on_rgw
