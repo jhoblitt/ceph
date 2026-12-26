@@ -3558,6 +3558,39 @@ def test_get_object_ifnonematch_failed():
     body = _get_body(response)
     assert body == 'bar'
 
+@pytest.mark.fails_on_rgw
+def test_get_object_ifmatch_star():
+    # RFC 9110 13.1.1: "*" matches any current representation, and none of a
+    # key that has no object
+    bucket_name = get_new_bucket()
+    client = get_client()
+    etag = client.put_object(Bucket=bucket_name, Key='foo', Body='bar')['ETag']
+
+    response = client.get_object(Bucket=bucket_name, Key='foo', IfMatch='*')
+    assert response['ETag'] == etag
+    assert _get_body(response) == 'bar'
+    response = client.head_object(Bucket=bucket_name, Key='foo', IfMatch='*')
+    assert response['ETag'] == etag
+
+    e = assert_raises(ClientError, client.get_object, Bucket=bucket_name, Key='none', IfMatch='*')
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 404
+    assert error_code == 'NoSuchKey'
+
+@pytest.mark.fails_on_rgw
+def test_get_object_ifnonematch_star():
+    # RFC 9110 13.1.2: "*" is false when there is any current representation,
+    # which a GET or HEAD answers with 304
+    bucket_name = get_new_bucket()
+    client = get_client()
+    etag = client.put_object(Bucket=bucket_name, Key='foo', Body='bar')['ETag']
+
+    for read in [client.get_object, client.head_object]:
+        e = assert_raises(ClientError, read, Bucket=bucket_name, Key='foo', IfNoneMatch='*')
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 304
+        assert e.response['ResponseMetadata']['HTTPHeaders']['etag'] == etag
+
 def test_get_object_ifmodifiedsince_good():
     bucket_name = get_new_bucket()
     client = get_client()
