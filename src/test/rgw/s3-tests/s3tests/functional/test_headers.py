@@ -1645,3 +1645,81 @@ def test_put_object_if_none_match_star_blank_continuation_line():
             client.put_object(Bucket=bucket, Key='foo', Body=b'one')
     # every request is sent before any is judged, so a failure names them all
     assert {k: v for k, v in answers.items() if v != (412, b'one')} == {}
+
+@pytest.mark.auth_aws4
+@pytest.mark.checksum
+@pytest.mark.fails_on_rgw
+def test_sigv4_streamed_upload_without_decoded_length():
+    # An aws-chunked body sent with a chunked transfer encoding need not say
+    # how long its data is, which an SDK given a pipe cannot. It is then as long
+    # as its chunks, and only its last chunk shows that it is whole: one that
+    # ends sooner, or whose trailer is wrong or gone, stores nothing. RGW
+    # refuses them all.
+    # https://tracker.ceph.com/issues/71183
+    bucket = get_new_bucket()
+    client = get_client()
+    signer = _get_s3sigv4_signer()
+    signer.payload = lambda request: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER'
+
+    def put(key, body, params=''):
+        req = AWSRequest(method='PUT', url=get_config_endpoint() + '/' + bucket + '/' + key + params,
+                         headers={'Content-Encoding': 'aws-chunked',
+                                  'X-Amz-Sdk-Checksum-Algorithm': 'CRC32',
+                                  'X-Amz-Trailer': 'x-amz-checksum-crc32'})
+        signer.add_auth(req)
+        # requests sends an iterator with a chunked transfer encoding
+        resp = requests.put(req.url, headers=dict(req.headers), data=iter([body]), verify=get_config_ssl_verify())
+        return resp.status_code
+
+    whole = b'6\r\nhello \r\n5\r\nworld\r\n0\r\nx-amz-checksum-crc32:DUoRhQ==\r\n\r\n'
+    assert put('whole', whole) == 200
+    assert client.get_object(Bucket=bucket, Key='whole')['Body'].read() == b'hello world'
+
+    upload_id = client.create_multipart_upload(Bucket=bucket, Key='parts')['UploadId']
+    assert put('parts', whole, '?partNumber=1&uploadId=' + upload_id) == 200
+    parts = client.list_parts(Bucket=bucket, Key='parts', UploadId=upload_id)['Parts']
+    assert [(p['PartNumber'], p['Size']) for p in parts] == [(1, 11)]
+    client.abort_multipart_upload(Bucket=bucket, Key='parts', UploadId=upload_id)
+
+    refused = {
+        'in-a-chunk': b'6\r\nhello \r\n5\r\nwor',
+        'between-chunks': b'6\r\nhello \r\n',
+        'before-the-last-chunk': b'6\r\nhello \r\n5\r\nworld\r\n',
+        'without-its-trailer': b'6\r\nhello \r\n5\r\nworld\r\n0\r\n\r\n',
+        'wrong-trailer': whole.replace(b'DUoRhQ==', b'AAAAAA=='),
+    }
+    # every body is tried before any is judged, so a failure names them all
+    answers = {key: put(key, body) for key, body in refused.items()}
+    assert answers == {key: 400 for key in refused}
+    for key in refused:
+        e = assert_raises(ClientError, client.head_object, Bucket=bucket, Key=key)
+        assert _get_status(e.response) == 404
+
+@pytest.mark.auth_aws4
+@pytest.mark.fails_on_rgw
+def test_sigv4_delete_with_chunked_transfer_encoding():
+    # A DELETE sent with a chunked transfer encoding is one with a body as far as
+    # its headers tell, so its signature holds that body to a hash. The empty
+    # body's is served and any other deletes nothing. RGW answers both 501.
+    # https://tracker.ceph.com/issues/71607
+    bucket = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket, Key='key', Body=b'data')
+
+    def delete(payload_hash):
+        signer = _get_s3sigv4_signer()
+        signer.payload = lambda request: payload_hash
+        req = AWSRequest(method='DELETE', url=get_config_endpoint() + '/' + bucket + '/key')
+        signer.add_auth(req)
+        # requests sends an iterator with a chunked transfer encoding
+        resp = requests.delete(req.url, headers=dict(req.headers), data=iter([]), verify=get_config_ssl_verify())
+        code = ET.fromstring(resp.content).findtext('Code') if resp.content else None
+        return resp.status_code, code
+
+    # sha256 of b'hello'
+    assert delete('2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824') == (400, 'XAmzContentSHA256Mismatch')
+    assert client.get_object(Bucket=bucket, Key='key')['Body'].read() == b'data'
+    # sha256 of no bytes
+    assert delete('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855') == (204, None)
+    e = assert_raises(ClientError, client.head_object, Bucket=bucket, Key='key')
+    assert _get_status(e.response) == 404
