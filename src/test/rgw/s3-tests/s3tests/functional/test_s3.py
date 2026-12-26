@@ -7399,6 +7399,139 @@ def test_multipart_get_part():
     assert status == 400
     assert error_code == 'InvalidPart'
 
+@pytest.mark.fails_on_dbstore
+@pytest.mark.fails_on_rgw
+def test_multipart_get_part_content_range():
+    # ceph/ceph's test_multipart_get_part since 099eec5651f, with its helper inlined
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = "mymultipart"
+
+    part_size = 5*1024*1024
+    part_sizes = 3 * [part_size] + [1*1024*1024]
+    part_count = len(part_sizes)
+    total_size = sum(part_sizes)
+
+    (upload_id, data, parts) = _multipart_upload(bucket_name, key, total_size, part_size, resend_parts=[2])
+
+    # request part before complete
+    e = assert_raises(ClientError, client.get_object, Bucket=bucket_name, Key=key, PartNumber=1)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 404
+    assert error_code == 'NoSuchKey'
+
+    res = client.complete_multipart_upload(Bucket=bucket_name, Key=key, UploadId=upload_id, MultipartUpload={'Parts': parts})
+    assert len(parts) == part_count
+
+    ofs = 0
+    for part, size in zip(parts, part_sizes):
+        # a partNumber read reports the part's byte range within the whole
+        # object and a 206 status, the same as a Range request
+        expected_range = 'bytes %d-%d/%d' % (ofs, ofs + size - 1, total_size)
+
+        response = client.head_object(Bucket=bucket_name, Key=key, PartNumber=part['PartNumber'])
+        assert response['ResponseMetadata']['HTTPStatusCode'] == 206
+        assert response['PartsCount'] == part_count
+        assert response['ETag'] == res['ETag']
+        assert response['ResponseMetadata']['HTTPHeaders']['content-range'] == expected_range
+
+        response = client.get_object(Bucket=bucket_name, Key=key, PartNumber=part['PartNumber'])
+        assert response['ResponseMetadata']['HTTPStatusCode'] == 206
+        assert response['PartsCount'] == part_count
+        assert response['ETag'] == res['ETag']
+        assert response['ContentLength'] == size
+        assert response['ResponseMetadata']['HTTPHeaders']['content-range'] == expected_range
+        # compare contents
+        for chunk in response['Body'].iter_chunks():
+            assert chunk.decode() == data[0:len(chunk)]
+            data = data[len(chunk):]
+
+        ofs += size
+
+    # request PartNumber out of range
+    e = assert_raises(ClientError, client.get_object, Bucket=bucket_name, Key=key, PartNumber=5)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'InvalidPart'
+
+@pytest.mark.storage_class
+@pytest.mark.fails_on_dbstore
+@pytest.mark.fails_on_rgw
+def test_multipart_get_part_storage_class():
+    # ceph/ceph's test of that name since 898d21dedbe, with its helper inlined
+    sc = configured_storage_classes()
+    if len(sc) < 2:
+        pytest.skip('requires a storage class other than STANDARD')
+    storage_class = sc[1]
+
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = "mymultipart"
+
+    part_size = 5*1024*1024
+    part_sizes = 3 * [part_size] + [1*1024*1024]
+    part_count = len(part_sizes)
+    total_size = sum(part_sizes)
+
+    upload_id = client.create_multipart_upload(Bucket=bucket_name, Key=key, StorageClass=storage_class)['UploadId']
+    data = ''
+    parts = []
+    for body in generate_random(total_size, part_size):
+        number = len(parts) + 1
+        data += body
+        args = dict(UploadId=upload_id, Bucket=bucket_name, Key=key, PartNumber=number, Body=body)
+        response = client.upload_part(**args)
+        parts.append({'ETag': response['ETag'].strip('"'), 'PartNumber': number})
+        if number == 3:
+            client.upload_part(**args)
+
+    # request part before complete
+    e = assert_raises(ClientError, client.get_object, Bucket=bucket_name, Key=key, PartNumber=1)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 404
+    assert error_code == 'NoSuchKey'
+
+    res = client.complete_multipart_upload(Bucket=bucket_name, Key=key, UploadId=upload_id, MultipartUpload={'Parts': parts})
+    assert len(parts) == part_count
+
+    response = client.head_object(Bucket=bucket_name, Key=key)
+    assert response['StorageClass'] == storage_class
+
+    response = client.get_object_attributes(Bucket=bucket_name, Key=key, ObjectAttributes=['ObjectParts'])
+    check_parts_count(response['ObjectParts'], part_count)
+    assert [part['Size'] for part in response['ObjectParts']['Parts']] == part_sizes
+
+    ofs = 0
+    for part, size in zip(parts, part_sizes):
+        # a partNumber read reports the part's byte range within the whole
+        # object and a 206 status, the same as a Range request
+        expected_range = 'bytes %d-%d/%d' % (ofs, ofs + size - 1, total_size)
+
+        response = client.head_object(Bucket=bucket_name, Key=key, PartNumber=part['PartNumber'])
+        assert response['ResponseMetadata']['HTTPStatusCode'] == 206
+        assert response['PartsCount'] == part_count
+        assert response['ETag'] == res['ETag']
+        assert response['ResponseMetadata']['HTTPHeaders']['content-range'] == expected_range
+
+        response = client.get_object(Bucket=bucket_name, Key=key, PartNumber=part['PartNumber'])
+        assert response['ResponseMetadata']['HTTPStatusCode'] == 206
+        assert response['PartsCount'] == part_count
+        assert response['ETag'] == res['ETag']
+        assert response['ContentLength'] == size
+        assert response['ResponseMetadata']['HTTPHeaders']['content-range'] == expected_range
+        # compare contents
+        for chunk in response['Body'].iter_chunks():
+            assert chunk.decode() == data[0:len(chunk)]
+            data = data[len(chunk):]
+
+        ofs += size
+
+    # request PartNumber out of range
+    e = assert_raises(ClientError, client.get_object, Bucket=bucket_name, Key=key, PartNumber=5)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'InvalidPart'
+
 @pytest.mark.encryption
 @pytest.mark.fails_on_dbstore
 def test_multipart_sse_c_get_part():
