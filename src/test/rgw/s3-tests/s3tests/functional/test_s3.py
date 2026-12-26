@@ -7550,6 +7550,36 @@ def test_non_multipart_get_part():
     assert response['ETag'] == etag
     assert _get_body(response) == 'body'
 
+@pytest.mark.fails_on_dbstore
+@pytest.mark.fails_on_rgw
+def test_non_multipart_get_part_content_range():
+    # ceph/ceph's test_non_multipart_get_part since 099eec5651f, for both of its
+    # body sizes: partNumber=1 gives back the entire object with a 206 and a
+    # full-object Content-Range, by GET and HEAD
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = "singlepart"
+
+    for size in [4, 3*1024*1024]:
+        body = 'a' * size
+        etag = client.put_object(Bucket=bucket_name, Key=key, Body=body)['ETag']
+
+        # request for PartNumber > 1 results in InvalidPart
+        e = assert_raises(ClientError, client.get_object, Bucket=bucket_name, Key=key, PartNumber=2)
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 400
+        assert error_code == 'InvalidPart'
+
+        expected_range = 'bytes 0-%d/%d' % (size - 1, size)
+        response = client.get_object(Bucket=bucket_name, Key=key, PartNumber=1)
+        assert response['ResponseMetadata']['HTTPStatusCode'] == 206
+        assert response['ETag'] == etag
+        assert _get_body(response) == body
+        assert response['ResponseMetadata']['HTTPHeaders']['content-range'] == expected_range
+        response = client.head_object(Bucket=bucket_name, Key=key, PartNumber=1)
+        assert response['ResponseMetadata']['HTTPStatusCode'] == 206
+        assert response['ResponseMetadata']['HTTPHeaders']['content-range'] == expected_range
+
 @pytest.mark.encryption
 @pytest.mark.fails_on_dbstore
 def test_non_multipart_sse_c_get_part():
