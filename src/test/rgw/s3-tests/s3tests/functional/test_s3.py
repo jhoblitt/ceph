@@ -6748,6 +6748,72 @@ def test_multipart_copy_improper_range():
         assert error_code == 'InvalidArgument'
 
 
+@pytest.mark.fails_on_rgw
+def test_multipart_upload_part_empty_copy_source():
+    # RGW takes an x-amz-copy-source that decodes to nothing for no header
+    # until https://tracker.ceph.com/issues/83150 is resolved, and stores the
+    # request's body as the part
+    client = get_client()
+    bucket_name = get_new_bucket()
+    upload_id = client.create_multipart_upload(Bucket=bucket_name, Key='dest')['UploadId']
+    client.upload_part(Bucket=bucket_name, Key='dest', UploadId=upload_id, PartNumber=1, Body='kept')
+
+    headers = {}
+    lf = (lambda **kwargs: kwargs['params']['headers'].update(headers))
+    client.meta.events.register('before-call.s3.UploadPart', lf)
+    for source in ['', '/' + bucket_name + '/src%ZZ']:
+        for copy_range in [{}, {'x-amz-copy-source-range': 'bytes=0-1'}]:
+            headers.clear()
+            headers.update({'x-amz-copy-source': source}, **copy_range)
+            for number in [1, 2]:
+                for body in ['', 'body']:
+                    e = assert_raises(ClientError, client.upload_part, Bucket=bucket_name, Key='dest',
+                                      UploadId=upload_id, PartNumber=number, Body=body)
+                    status, error_code = _get_status_and_error_code(e.response)
+                    assert status == 400
+                    assert error_code == 'InvalidArgument'
+
+    parts = client.list_parts(Bucket=bucket_name, Key='dest', UploadId=upload_id)['Parts']
+    assert [(p['PartNumber'], p['Size']) for p in parts] == [(1, 4)]
+
+
+@pytest.mark.fails_on_rgw
+def test_object_put_range_empty_copy_source():
+    # beside x-amz-copy-source-range RGW takes the PUT for no CopyObject, and
+    # until https://tracker.ceph.com/issues/83150 is resolved stores the
+    # request's body as the object
+    client = get_client()
+    bucket_name = get_new_bucket()
+
+    headers = {'x-amz-copy-source-range': 'bytes=0-1'}
+    lf = (lambda **kwargs: kwargs['params']['headers'].update(headers))
+    client.meta.events.register('before-call.s3.PutObject', lf)
+    for source in ['', '/' + bucket_name + '/src%ZZ']:
+        headers['x-amz-copy-source'] = source
+        for body in ['', 'body']:
+            e = assert_raises(ClientError, client.put_object, Bucket=bucket_name, Key='dest', Body=body)
+            status, error_code = _get_status_and_error_code(e.response)
+            assert status == 400
+            assert error_code == 'InvalidArgument'
+
+    assert get_objects_list(bucket_name) == []
+
+
+def test_multipart_upload_part_copy_range_without_source():
+    # without x-amz-copy-source the request is an UploadPart, whatever else
+    # it says of a copy
+    client = get_client()
+    bucket_name = get_new_bucket()
+    upload_id = client.create_multipart_upload(Bucket=bucket_name, Key='dest')['UploadId']
+
+    lf = (lambda **kwargs: kwargs['params']['headers'].update({'x-amz-copy-source-range': 'bytes=0-1'}))
+    client.meta.events.register('before-call.s3.UploadPart', lf)
+    part = client.upload_part(Bucket=bucket_name, Key='dest', UploadId=upload_id, PartNumber=1, Body='body')
+    client.complete_multipart_upload(Bucket=bucket_name, Key='dest', UploadId=upload_id,
+                                     MultipartUpload={'Parts': [{'ETag': part['ETag'], 'PartNumber': 1}]})
+    assert _get_body(client.get_object(Bucket=bucket_name, Key='dest')) == 'body'
+
+
 def test_multipart_copy_without_range():
     client = get_client()
     src_key = 'source'
