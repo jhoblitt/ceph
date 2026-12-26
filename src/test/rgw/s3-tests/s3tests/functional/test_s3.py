@@ -27696,9 +27696,9 @@ def test_bucket_policy_deny_resource_tag_multipart():
 @pytest.mark.bucket_policy
 @pytest.mark.versioning
 @pytest.mark.fails_on_rgw
-# aws doesn't support s3:ExistingObjectTag for the requests of an upload
 @pytest.mark.fails_on_aws
 def test_bucket_policy_existing_tag_multipart_version_id():
+    # aws doesn't support s3:ExistingObjectTag for the requests of an upload.
     # The requests of a multipart upload take no versionId, so one named in the
     # query does not choose the version whose tags a policy is judged by: it is
     # the current one. RGW reads the tags of the version named, and none of a
