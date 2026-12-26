@@ -27690,3 +27690,69 @@ def test_bucket_policy_deny_resource_tag_multipart():
             for upload in client.list_multipart_uploads(Bucket=bucket_name).get('Uploads', []):
                 client.abort_multipart_upload(Bucket=bucket_name, Key=upload['Key'], UploadId=upload['UploadId'])
         assert (answers, keys) == (dict.fromkeys(answers, want), stored), 'frozen={}'.format(value)
+
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.versioning
+@pytest.mark.fails_on_rgw
+# aws doesn't support s3:ExistingObjectTag for the requests of an upload
+@pytest.mark.fails_on_aws
+def test_bucket_policy_existing_tag_multipart_version_id():
+    # The requests of a multipart upload take no versionId, so one named in the
+    # query does not choose the version whose tags a policy is judged by: it is
+    # the current one. RGW reads the tags of the version named, and none of a
+    # version that does not exist, and so serves what a Deny on the current
+    # version's tag covers, and what an Allow on an old version's tag names.
+    client = get_client()
+    alt_client = get_alt_client()
+    version_id = None
+
+    def add_version_id(**kwargs):
+        if version_id:
+            url = kwargs['params']['url']
+            kwargs['params']['url'] = url + ('&' if '?' in url else '?') + 'versionId=' + version_id
+    for event in ['CreateMultipartUpload', 'ListParts', 'AbortMultipartUpload', 'CompleteMultipartUpload']:
+        alt_client.meta.events.register('before-call.s3.' + event, add_version_id)
+
+    def answer(call, **params):
+        try:
+            return call(Bucket=bucket_name, Key='k', **params)['ResponseMetadata']['HTTPStatusCode']
+        except ClientError as e:
+            return _get_status_and_error_code(e.response)
+
+    def tagged(value):
+        return {"StringEquals": {"s3:ExistingObjectTag/frozen": value}}
+
+    answers = {}
+    for effect, named in [(e, n) for e in ('Deny', 'Allow') for n in ('none', 'old', 'missing')]:
+        version_id = None
+        bucket_name = get_new_bucket()
+        check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+        old = client.put_object(Bucket=bucket_name, Key='k', Body='old', Tagging='frozen=false')['VersionId']
+        client.put_object(Bucket=bucket_name, Key='k', Body='current', Tagging='frozen=true')
+        resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+        actions = ["s3:PutObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"]
+        try:
+            # the owner's uploads, so that alt's requests are served by the policy alone
+            uploads = [client.create_multipart_upload(Bucket=bucket_name, Key='k')['UploadId'] for _ in range(2)]
+            part = client.upload_part(Bucket=bucket_name, Key='k', UploadId=uploads[0], PartNumber=1, Body='bar')
+
+            if effect == 'Deny':
+                policy = Policy().add_statement(Statement(actions, resource)).add_statement(Statement(actions, resource, effect="Deny", condition=tagged('true')))
+            else:
+                policy = Policy().add_statement(Statement(actions, resource, condition=tagged('false')))
+            client.put_bucket_policy(Bucket=bucket_name, Policy=policy.to_json())
+            version_id = {'none': None, 'old': old, 'missing': 'aVersionIdNotWritten'}[named]
+            answers[effect, named] = [
+                answer(alt_client.create_multipart_upload),
+                answer(alt_client.list_parts, UploadId=uploads[0]),
+                answer(alt_client.abort_multipart_upload, UploadId=uploads[1]),
+                answer(alt_client.complete_multipart_upload, UploadId=uploads[0],
+                       MultipartUpload={'Parts': [{'ETag': part['ETag'], 'PartNumber': 1}]}),
+            ]
+        finally:
+            client.delete_bucket_policy(Bucket=bucket_name)
+            for upload in client.list_multipart_uploads(Bucket=bucket_name).get('Uploads', []):
+                client.abort_multipart_upload(Bucket=bucket_name, Key=upload['Key'], UploadId=upload['UploadId'])
+    assert answers == dict.fromkeys(answers, [(403, 'AccessDenied')] * 4)
