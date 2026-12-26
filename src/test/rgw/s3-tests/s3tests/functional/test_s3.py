@@ -15223,12 +15223,11 @@ def test_post_object_tags_authenticated_request():
     body = _get_body(response)
     assert body == 'bar'
 
-_misspelled_tagging = ('<Taggin xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet>'
-                       '<Tag><Key>2</Key><Value>2</Value></Tag></TagSet></Taggin>')
-
 @pytest.mark.tagging
 @pytest.mark.fails_on_dbstore
 def test_put_obj_tagging_misspelled_root():
+    _misspelled_tagging = ('<Taggin xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet>'
+                           '<Tag><Key>2</Key><Value>2</Value></Tag></TagSet></Taggin>')
     key = 'testputtags'
     bucket_name = _create_key_with_random_content(key)
     client = get_client()
@@ -15251,6 +15250,8 @@ def test_put_obj_tagging_misspelled_root():
 
 @pytest.mark.tagging
 def test_put_bucket_tagging_misspelled_root():
+    _misspelled_tagging = ('<Taggin xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet>'
+                           '<Tag><Key>2</Key><Value>2</Value></Tag></TagSet></Taggin>')
     bucket_name = get_new_bucket()
     client = get_client()
 
@@ -15271,6 +15272,8 @@ def test_put_bucket_tagging_misspelled_root():
 @pytest.mark.tagging
 @pytest.mark.fails_on_dbstore
 def test_post_object_tags_misspelled_root():
+    _misspelled_tagging = ('<Taggin xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet>'
+                           '<Tag><Key>2</Key><Value>2</Value></Tag></TagSet></Taggin>')
     bucket_name = get_new_bucket_name()
     client = get_client()
     url = _get_post_url(bucket_name)
