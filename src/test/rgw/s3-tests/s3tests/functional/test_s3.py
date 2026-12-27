@@ -28792,3 +28792,32 @@ def test_bucket_policy_copy_obj_s3_noenc():
     response = client.copy_object(Bucket=bucket_name, Key='copy_enc',
                                   CopySource=copy_source, ServerSideEncryption='AES256')
     assert response['ResponseMetadata']['HTTPHeaders']['x-amz-server-side-encryption'] == 'AES256'
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_deny_copy_obj_s3_enc():
+    # A Deny on the encryption a request asks for refuses the copy that asks for
+    # it. RGW adds no encryption key to a copy's check.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    client.put_object(Bucket=bucket_name, Key='source', Body='asdf')
+    policy_document = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource, "Action": ["s3:GetObject", "s3:PutObject"]},
+            {"Effect": "Deny", "Principal": alt_principal, "Resource": resource, "Action": "s3:PutObject",
+             "Condition": {"StringEquals": {"s3:x-amz-server-side-encryption": "AES256"}}},
+        ]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    copy_source = {'Bucket': bucket_name, 'Key': 'source'}
+    e = assert_raises(ClientError, alt_client.copy_object, Bucket=bucket_name, Key='refused',
+                      CopySource=copy_source, ServerSideEncryption='AES256')
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+    alt_client.copy_object(Bucket=bucket_name, Key='served', CopySource=copy_source)
