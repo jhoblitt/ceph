@@ -6122,6 +6122,41 @@ def test_object_copy_to_itself_with_metadata():
     response = client.get_object(Bucket=bucket_name, Key='foo123bar')
     assert response['Metadata'] == metadata
 
+def test_object_copy_to_itself_null_version_with_metadata():
+    # An object of a bucket never versioned is its key's null version, so a
+    # copy that names versionId=null rewrites the object it reads.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    for key, body in (('short', b'foo'), ('long', os.urandom(9 * 1024 * 1024))):
+        client.put_object(Bucket=bucket_name, Key=key, Body=body)
+        copy_source = {'Bucket': bucket_name, 'Key': key, 'VersionId': 'null'}
+        for metadata in ({'foo': 'bar'}, {'foo': 'baz'}):
+            client.copy_object(Bucket=bucket_name, CopySource=copy_source, Key=key, Metadata=metadata, MetadataDirective='REPLACE')
+            response = client.get_object(Bucket=bucket_name, Key=key)
+            assert response['Metadata'] == metadata
+            assert response['Body'].read() == body
+
+@pytest.mark.versioning
+def test_versioning_suspended_copy_to_itself_null_version_with_metadata():
+    # The copy replaces the null version alone. The older version stays.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    for key, body in (('short', b'foo'), ('long', os.urandom(9 * 1024 * 1024))):
+        check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+        old = client.put_object(Bucket=bucket_name, Key=key, Body=b'old')['VersionId']
+        check_configure_versioning_retry(bucket_name, "Suspended", "Suspended")
+        client.put_object(Bucket=bucket_name, Key=key, Body=body)
+        copy_source = {'Bucket': bucket_name, 'Key': key, 'VersionId': 'null'}
+        for metadata in ({'foo': 'bar'}, {'foo': 'baz'}):
+            client.copy_object(Bucket=bucket_name, CopySource=copy_source, Key=key, Metadata=metadata, MetadataDirective='REPLACE')
+            for named in ({}, {'VersionId': 'null'}):
+                response = client.get_object(Bucket=bucket_name, Key=key, **named)
+                assert response['Metadata'] == metadata
+                assert response['Body'].read() == body
+        versions = client.list_object_versions(Bucket=bucket_name, Prefix=key)['Versions']
+        assert [(v['VersionId'], v['IsLatest']) for v in versions] == [('null', True), (old, False)]
+        assert _get_body(client.get_object(Bucket=bucket_name, Key=key, VersionId=old)) == 'old'
+
 @pytest.mark.fails_on_dbstore
 def test_object_copy_diff_bucket():
     bucket_name1 = get_new_bucket()
