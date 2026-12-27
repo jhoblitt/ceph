@@ -28289,3 +28289,38 @@ def test_bucket_create_configuration_without_location():
     assert b'CreateBucketConfiguration' in bodies[0]
     assert b'LocationConstraint' not in bodies[0]
     client.head_bucket(Bucket=bucket_name)
+
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_create_multipart_upload_tagging_query_deny():
+    # A CreateMultipartUpload whose query also holds 'tagging' sets the tags of
+    # its header, so a Deny of s3:PutObjectTagging on one of them refuses it. RGW
+    # makes no such check.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    policy_document = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource, "Action": ["s3:PutObject", "s3:PutObjectTagging"]},
+            {"Effect": "Deny", "Principal": alt_principal, "Resource": resource, "Action": "s3:PutObjectTagging",
+             "Condition": {"StringEquals": {"s3:RequestObjectTag/classified": "yes"}}},
+        ]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    def add_tagging(request, **kwargs):
+        request.url += '&tagging'
+
+    alt_client.meta.events.register('before-sign.s3.CreateMultipartUpload', add_tagging)
+    e = assert_raises(ClientError, alt_client.create_multipart_upload, Bucket=bucket_name, Key='foo', Tagging='classified=yes')
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+    assert 'Uploads' not in client.list_multipart_uploads(Bucket=bucket_name)
+
+    response = alt_client.create_multipart_upload(Bucket=bucket_name, Key='foo', Tagging='classified=no')
+    client.abort_multipart_upload(Bucket=bucket_name, Key='foo', UploadId=response['UploadId'])
