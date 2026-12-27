@@ -28860,3 +28860,32 @@ def test_bucket_policy_deny_copy_source_spellings():
             e = assert_raises(ClientError, copy, lead + bucket_name + source)
             assert _get_status_and_error_code(e.response) == (403, 'AccessDenied'), lead + source
     copy('/' + bucket_name + '/%70ublic/foo')
+
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_deny_existing_tag_variable():
+    # A Deny whose value names a tag of the object refuses the object to the
+    # user the tag names. RGW loads the tags only for a condition's key.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    client.put_object(Bucket=bucket_name, Key='theirs', Body='asdf', Tagging='owner=' + get_alt_user_id())
+    client.put_object(Bucket=bucket_name, Key='other', Body='asdf', Tagging='owner=nobody')
+    policy_document = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource, "Action": "s3:GetObject"},
+            {"Effect": "Deny", "Principal": alt_principal, "Resource": resource, "Action": "s3:GetObject",
+             "Condition": {"StringEquals": {"aws:username": "${s3:ExistingObjectTag/owner}"}}},
+        ]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    e = assert_raises(ClientError, alt_client.get_object, Bucket=bucket_name, Key='theirs')
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+    assert _get_body(alt_client.get_object(Bucket=bucket_name, Key='other')) == 'asdf'
