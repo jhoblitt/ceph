@@ -28324,3 +28324,117 @@ def test_create_multipart_upload_tagging_query_deny():
 
     response = alt_client.create_multipart_upload(Bucket=bucket_name, Key='foo', Tagging='classified=no')
     client.abort_multipart_upload(Bucket=bucket_name, Key='foo', UploadId=response['UploadId'])
+
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_object_copy_source_tags_request_tag():
+    # A copy that keeps its source's tags is judged by them as the tags it
+    # sets. RGW adds no request tag to a copy's check.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    client.put_object(Bucket=bucket_name, Key='source', Body='asdf', Tagging='classified=yes')
+    policy_document = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource, "Action": ["s3:GetObject", "s3:GetObjectTagging", "s3:PutObject", "s3:PutObjectTagging"]},
+            {"Effect": "Deny", "Principal": alt_principal, "Resource": resource, "Action": "s3:PutObject",
+             "Condition": {"StringEquals": {"s3:RequestObjectTag/classified": "yes"}}},
+        ]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    def copy(key, **kwargs):
+        return alt_client.copy_object(Bucket=bucket_name, Key=key,
+                                      CopySource={'Bucket': bucket_name, 'Key': 'source'}, **kwargs)
+
+    def refused(key, **kwargs):
+        e = assert_raises(ClientError, copy, key, **kwargs)
+        assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+        e = assert_raises(ClientError, client.head_object, Bucket=bucket_name, Key=key)
+        assert _get_status_and_error_code(e.response)[0] == 404
+
+    refused('kept')
+    copy('replaced', TaggingDirective='REPLACE', MetadataDirective='REPLACE', Tagging='classified=no')
+
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_object_copy_replace_without_tags():
+    # A copy that replaces its source's tags and sends none sets no tag, so a
+    # policy that refuses an object without the tag refuses it. RGW adds no
+    # request tag to a copy's check, and refuses the tagged copy as well.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    client.put_object(Bucket=bucket_name, Key='source', Body='asdf', Tagging='classified=yes')
+    policy_document = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource, "Action": ["s3:GetObject", "s3:GetObjectTagging", "s3:PutObject", "s3:PutObjectTagging"]},
+            {"Effect": "Deny", "Principal": alt_principal, "Resource": resource, "Action": "s3:PutObject",
+             "Condition": {"Null": {"s3:RequestObjectTag/classified": "true"}}},
+        ]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    def copy(key, **kwargs):
+        return alt_client.copy_object(Bucket=bucket_name, Key=key,
+                                      CopySource={'Bucket': bucket_name, 'Key': 'source'}, **kwargs)
+
+    def refused(key, **kwargs):
+        e = assert_raises(ClientError, copy, key, **kwargs)
+        assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+        e = assert_raises(ClientError, client.head_object, Bucket=bucket_name, Key=key)
+        assert _get_status_and_error_code(e.response)[0] == 404
+
+    refused('bare', TaggingDirective='REPLACE', MetadataDirective='REPLACE')
+    copy('tagged', TaggingDirective='REPLACE', MetadataDirective='REPLACE', Tagging='classified=no')
+
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_object_copy_source_tags_need_put_object_tagging():
+    # A copy that stores its source's tags needs s3:PutObjectTagging, as one
+    # that clears its destination's does, and a copy of an untagged source does
+    # not. RGW asks for it for none.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    client.put_object(Bucket=bucket_name, Key='source', Body='asdf', Tagging='classified=yes')
+    client.put_object(Bucket=bucket_name, Key='untagged', Body='asdf')
+    policy_document = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource, "Action": ["s3:GetObject", "s3:GetObjectTagging", "s3:PutObject"]},
+            {"Effect": "Deny", "Principal": alt_principal, "Resource": resource, "Action": "s3:PutObjectTagging"},
+        ]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    def copy(key, **kwargs):
+        return alt_client.copy_object(Bucket=bucket_name, Key=key,
+                                      CopySource={'Bucket': bucket_name, 'Key': 'source'}, **kwargs)
+
+    def refused(key, **kwargs):
+        e = assert_raises(ClientError, copy, key, **kwargs)
+        assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+        e = assert_raises(ClientError, client.head_object, Bucket=bucket_name, Key=key)
+        assert _get_status_and_error_code(e.response)[0] == 404
+
+    refused('kept')
+    refused('bare', TaggingDirective='REPLACE', MetadataDirective='REPLACE')
+    alt_client.copy_object(Bucket=bucket_name, Key='copy', CopySource={'Bucket': bucket_name, 'Key': 'untagged'})
