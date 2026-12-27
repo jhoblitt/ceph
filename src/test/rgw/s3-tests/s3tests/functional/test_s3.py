@@ -28821,3 +28821,42 @@ def test_bucket_policy_deny_copy_obj_s3_enc():
                       CopySource=copy_source, ServerSideEncryption='AES256')
     assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
     alt_client.copy_object(Bucket=bucket_name, Key='served', CopySource=copy_source)
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_deny_copy_source_spellings():
+    # A Deny on a copy's source refuses the source however the header spells
+    # it. RGW compares the header as sent.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    for key in ['private/foo', 'public/foo']:
+        client.put_object(Bucket=bucket_name, Key=key, Body='asdf')
+    policy_document = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource, "Action": ["s3:GetObject", "s3:PutObject"]},
+            {"Effect": "Deny", "Principal": alt_principal, "Resource": resource, "Action": "s3:PutObject",
+             "Condition": {"StringLike": {"s3:x-amz-copy-source": bucket_name + "/private/*"}}},
+        ]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    def copy(source):
+        # boto3 encodes a source of its own, so the header is set as it is.
+        set_source = (lambda params, **kwargs: params['headers'].update({'x-amz-copy-source': source}))
+        alt_client.meta.events.register('before-call.s3.CopyObject', set_source)
+        try:
+            return alt_client.copy_object(Bucket=bucket_name, Key='copy', CopySource=bucket_name + '/public/foo')
+        finally:
+            alt_client.meta.events.unregister('before-call.s3.CopyObject', set_source)
+
+    for source in ['/private/foo', '/%70rivate/foo', '%2Fprivate%2Ffoo']:
+        for lead in ['', '/']:
+            e = assert_raises(ClientError, copy, lead + bucket_name + source)
+            assert _get_status_and_error_code(e.response) == (403, 'AccessDenied'), lead + source
+    copy('/' + bucket_name + '/%70ublic/foo')
