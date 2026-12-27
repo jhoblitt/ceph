@@ -28438,3 +28438,67 @@ def test_object_copy_source_tags_need_put_object_tagging():
     refused('kept')
     refused('bare', TaggingDirective='REPLACE', MetadataDirective='REPLACE')
     alt_client.copy_object(Bucket=bucket_name, Key='copy', CopySource={'Bucket': bucket_name, 'Key': 'untagged'})
+
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_put_object_tagging_deny_request_tag():
+    # PutObjectTagging sets the tags its body holds, so a Deny on one of them
+    # refuses it. RGW adds no request tag to its check.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    client.put_object(Bucket=bucket_name, Key='foo', Body='asdf')
+    policy_document = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource, "Action": "s3:PutObjectTagging"},
+            {"Effect": "Deny", "Principal": alt_principal, "Resource": resource, "Action": "s3:PutObjectTagging",
+             "Condition": {"StringEquals": {"s3:RequestObjectTag/classified": "yes"}}},
+        ]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    tags = {'TagSet': [{'Key': 'classified', 'Value': 'yes'}]}
+    e = assert_raises(ClientError, alt_client.put_object_tagging, Bucket=bucket_name, Key='foo', Tagging=tags)
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+    assert client.get_object_tagging(Bucket=bucket_name, Key='foo')['TagSet'] == []
+
+    tags = {'TagSet': [{'Key': 'classified', 'Value': 'no'}]}
+    alt_client.put_object_tagging(Bucket=bucket_name, Key='foo', Tagging=tags)
+    assert client.get_object_tagging(Bucket=bucket_name, Key='foo')['TagSet'] == tags['TagSet']
+
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_put_object_tagging_allow_request_tag():
+    # An Allow on a tag grants the PutObjectTagging whose body sets it, and no
+    # other. RGW adds no request tag to its check, and refuses both.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    client.put_object(Bucket=bucket_name, Key='foo', Body='asdf')
+    policy_document = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource, "Action": "s3:PutObjectTagging",
+             "Condition": {"StringEquals": {"s3:RequestObjectTag/project": "a"}}},
+        ]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    tags = {'TagSet': [{'Key': 'project', 'Value': 'b'}]}
+    e = assert_raises(ClientError, alt_client.put_object_tagging, Bucket=bucket_name, Key='foo', Tagging=tags)
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+
+    tags = {'TagSet': [{'Key': 'project', 'Value': 'a'}]}
+    alt_client.put_object_tagging(Bucket=bucket_name, Key='foo', Tagging=tags)
+    assert client.get_object_tagging(Bucket=bucket_name, Key='foo')['TagSet'] == tags['TagSet']
