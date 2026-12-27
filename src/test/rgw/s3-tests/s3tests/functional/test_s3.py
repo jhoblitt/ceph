@@ -28502,3 +28502,53 @@ def test_put_object_tagging_allow_request_tag():
     tags = {'TagSet': [{'Key': 'project', 'Value': 'a'}]}
     alt_client.put_object_tagging(Bucket=bucket_name, Key='foo', Tagging=tags)
     assert client.get_object_tagging(Bucket=bucket_name, Key='foo')['TagSet'] == tags['TagSet']
+
+
+@pytest.mark.tagging
+@pytest.mark.fails_on_rgw
+def test_put_obj_tagging_misspelled_tag():
+    # A tagging document that misspells one Tag is malformed, and sets none of
+    # its tags. RGW passes over the element it does not know.
+    bucket_name = _create_objects(keys=['foo'])
+    client = get_client()
+    body = ('<Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet>'
+            '<Tag><Key>a</Key><Value>1</Value></Tag><Tga><Key>b</Key><Value>2</Value></Tga></TagSet></Tagging>')
+    client.meta.events.register('before-call.s3.PutObjectTagging', lambda params, **kwargs: params.update(body=body.encode()))
+
+    e = assert_raises(ClientError, client.put_object_tagging, Bucket=bucket_name, Key='foo', Tagging=_create_simple_tagset(1))
+    assert _get_status_and_error_code(e.response) == (400, 'MalformedXML')
+    assert client.get_object_tagging(Bucket=bucket_name, Key='foo')['TagSet'] == []
+
+
+@pytest.mark.tagging
+@pytest.mark.fails_on_rgw
+def test_bucket_tagging_misspelled_tag():
+    # A tagging document that misspells one Tag is malformed, and sets none of
+    # its tags. RGW passes over the element it does not know.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    body = ('<Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet>'
+            '<Tag><Key>a</Key><Value>1</Value></Tag><Tga><Key>b</Key><Value>2</Value></Tga></TagSet></Tagging>')
+
+    res = _put_raw_subresource(bucket_name, 'tagging', body)
+    assert res.status_code == 400
+    assert ET.fromstring(res.content).findtext('Code') == 'MalformedXML'
+    e = assert_raises(ClientError, client.get_bucket_tagging, Bucket=bucket_name)
+    assert _get_status_and_error_code(e.response) == (404, 'NoSuchTagSet')
+
+
+@pytest.mark.tagging
+@pytest.mark.fails_on_rgw
+def test_post_object_tags_misspelled_tag():
+    # A tagging document that misspells one Tag is malformed, and sets none of
+    # its tags. RGW passes over the element it does not know.
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(ACL='public-read-write', Bucket=bucket_name)
+    body = ('<Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet>'
+            '<Tag><Key>a</Key><Value>1</Value></Tag><Tga><Key>b</Key><Value>2</Value></Tga></TagSet></Tagging>')
+    payload = OrderedDict([("key", 'foo'), ("tagging", body), ('file', ('bar'))])
+
+    res = requests.post(_get_post_url(bucket_name), files=payload, verify=get_config_ssl_verify())
+    assert res.status_code == 400
+    assert 'Contents' not in client.list_objects(Bucket=bucket_name)
