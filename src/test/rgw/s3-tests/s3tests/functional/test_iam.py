@@ -526,6 +526,40 @@ def test_deny_bucket_actions_in_user_policy():
 
 @pytest.mark.user_policy
 @pytest.mark.iam_tenant
+@pytest.mark.fails_on_dbstore
+@pytest.mark.fails_on_rgw
+def test_deny_create_bucket_location_constraint_in_user_policy():
+    # S3 sets s3:LocationConstraint to the constraint a CreateBucket names. RGW
+    # sets no such key, so it creates the bucket the Deny below names.
+    from . import get_main_api_name
+    client = get_iam_client()
+    s3_client = get_alt_client()
+    location = get_main_api_name()
+
+    policy_document = json.dumps(
+        {"Version": "2012-10-17",
+         "Statement": {
+             "Effect": "Deny",
+             "Action": "s3:CreateBucket",
+             "Resource": "arn:aws:s3:::*",
+             "Condition": {"StringEquals": {"s3:LocationConstraint": location}}}}
+    )
+    client.put_user_policy(PolicyDocument=policy_document, PolicyName='DenyLocation',
+                           UserName=get_alt_user_id())
+    try:
+        e = assert_raises(ClientError, s3_client.create_bucket, Bucket=get_new_bucket_name(),
+                          CreateBucketConfiguration={'LocationConstraint': location})
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 403
+        assert error_code == 'AccessDenied'
+        response = s3_client.create_bucket(Bucket=get_new_bucket_name())
+        assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+    finally:
+        client.delete_user_policy(PolicyName='DenyLocation', UserName=get_alt_user_id())
+
+
+@pytest.mark.user_policy
+@pytest.mark.iam_tenant
 def test_allow_object_actions_in_user_policy():
     client = get_iam_client()
     s3_client_alt = get_alt_client()
