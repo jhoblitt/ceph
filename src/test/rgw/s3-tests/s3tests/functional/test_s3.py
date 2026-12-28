@@ -28995,3 +28995,38 @@ def test_bucket_policy_deny_copy_source_not_like_query():
         e = assert_raises(ClientError, copy, bucket_name + source)
         assert _get_status_and_error_code(e.response) == (403, 'AccessDenied'), source
     copy(bucket_name + '/foo.jpg')
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_deny_upload_part_copy_source():
+    # A Deny on a copy's source refuses an UploadPartCopy of it. RGW adds the key
+    # to a CopyObject's check alone.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    for key in ['private/foo', 'public/foo']:
+        client.put_object(Bucket=bucket_name, Key=key, Body='asdf')
+    policy_document = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource, "Action": ["s3:GetObject", "s3:PutObject"]},
+            {"Effect": "Deny", "Principal": alt_principal, "Resource": resource, "Action": "s3:PutObject",
+             "Condition": {"StringLike": {"s3:x-amz-copy-source": bucket_name + "/private/*"}}},
+        ]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    upload_id = alt_client.create_multipart_upload(Bucket=bucket_name, Key='copy')['UploadId']
+
+    def copy_part(key):
+        return alt_client.upload_part_copy(Bucket=bucket_name, Key='copy', UploadId=upload_id, PartNumber=1,
+                                           CopySource={'Bucket': bucket_name, 'Key': key})
+
+    e = assert_raises(ClientError, copy_part, 'private/foo')
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+    copy_part('public/foo')
+    client.abort_multipart_upload(Bucket=bucket_name, Key='copy', UploadId=upload_id)
