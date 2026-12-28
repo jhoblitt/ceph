@@ -29095,3 +29095,99 @@ def test_object_copy_source_tags_without_put_object_tagging():
                       CopySource={'Bucket': bucket_name, 'Key': 'source'})
     assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
     alt_client.copy_object(Bucket=bucket_name, Key='copy', CopySource={'Bucket': bucket_name, 'Key': 'untagged'})
+
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_deny_request_tag_keys_copy_and_multipart():
+    # A Deny on a tag key refuses a copy and a multipart upload that store a tag of
+    # the key. RGW has no s3:RequestObjectTagKeys.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    for key in ['classified', 'project']:
+        client.put_object(Bucket=bucket_name, Key=key, Body='asdf', Tagging=key + '=1')
+    policy_document = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource,
+             "Action": ["s3:GetObject", "s3:GetObjectTagging", "s3:PutObject", "s3:PutObjectTagging"]},
+            {"Effect": "Deny", "Principal": alt_principal, "Resource": resource, "Action": "s3:PutObject",
+             "Condition": {"ForAnyValue:StringEquals": {"s3:RequestObjectTagKeys": ["classified"]}}},
+        ]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    def keep(key):
+        alt_client.copy_object(Bucket=bucket_name, Key='copy', CopySource={'Bucket': bucket_name, 'Key': key})
+
+    def replace(key):
+        alt_client.copy_object(Bucket=bucket_name, Key='copy', CopySource={'Bucket': bucket_name, 'Key': 'classified'},
+                               TaggingDirective='REPLACE', Tagging=key + '=1')
+
+    def upload(key):
+        upload_id = alt_client.create_multipart_upload(Bucket=bucket_name, Key='upload', Tagging=key + '=1')['UploadId']
+        client.abort_multipart_upload(Bucket=bucket_name, Key='upload', UploadId=upload_id)
+
+    for write in [keep, replace, upload]:
+        e = assert_raises(ClientError, write, 'classified')
+        assert _get_status_and_error_code(e.response) == (403, 'AccessDenied'), write.__name__
+        write('project')
+
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_request_tag_keys_for_all_values():
+    # ForAllValues holds where each of the request's tag keys is in the list, and for
+    # a request that sets no tag. RGW has no s3:RequestObjectTagKeys, so there it
+    # holds for every request.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    client.put_object(Bucket=bucket_name, Key='foo', Body='asdf')
+    condition = {"ForAllValues:StringEquals": {"s3:RequestObjectTagKeys": ["project", "owner"]}}
+    listed, other = 'project=a&owner=b', 'project=a&classified=yes'
+
+    def put(tagging):
+        alt_client.put_object(Bucket=bucket_name, Key='bar', Body='asdf', Tagging=tagging)
+
+    def put_tagging(tagging):
+        tags = [dict(zip(('Key', 'Value'), t.split('='))) for t in tagging.split('&')]
+        alt_client.put_object_tagging(Bucket=bucket_name, Key='foo', Tagging={'TagSet': tags})
+
+    client.put_bucket_policy(Bucket=bucket_name, Policy=json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource,
+             "Action": ["s3:PutObject", "s3:PutObjectTagging"], "Condition": condition},
+        ]
+    }))
+    alt_client.put_object(Bucket=bucket_name, Key='bar', Body='asdf')
+    for write in [put, put_tagging]:
+        write(listed)
+        e = assert_raises(ClientError, write, other)
+        assert _get_status_and_error_code(e.response) == (403, 'AccessDenied'), write.__name__
+
+    client.put_bucket_policy(Bucket=bucket_name, Policy=json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource, "Action": ["s3:PutObject", "s3:PutObjectTagging"]},
+            {"Effect": "Deny", "Principal": alt_principal, "Resource": resource,
+             "Action": ["s3:PutObject", "s3:PutObjectTagging"], "Condition": condition},
+        ]
+    }))
+    e = assert_raises(ClientError, alt_client.put_object, Bucket=bucket_name, Key='bar', Body='asdf')
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+    for write in [put, put_tagging]:
+        e = assert_raises(ClientError, write, listed)
+        assert _get_status_and_error_code(e.response) == (403, 'AccessDenied'), write.__name__
+        write(other)
