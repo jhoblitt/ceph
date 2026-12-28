@@ -29066,3 +29066,32 @@ def test_bucket_policy_deny_request_tag_keys():
     tags = {'TagSet': [{'Key': 'project', 'Value': 'a'}]}
     alt_client.put_object_tagging(Bucket=bucket_name, Key='foo', Tagging=tags)
     assert client.get_object_tagging(Bucket=bucket_name, Key='foo')['TagSet'] == tags['TagSet']
+
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_object_copy_source_tags_without_put_object_tagging():
+    # A copy that stores its source's tags is refused where nothing allows the
+    # requester s3:PutObjectTagging, as its PutObjectTagging is. RGW asks for it
+    # for no copy before main e82ccd08.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    client.put_object(Bucket=bucket_name, Key='source', Body='asdf', Tagging='classified=yes')
+    client.put_object(Bucket=bucket_name, Key='untagged', Body='asdf')
+    policy_document = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource, "Action": ["s3:GetObject", "s3:GetObjectTagging", "s3:PutObject"]},
+        ]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    e = assert_raises(ClientError, alt_client.copy_object, Bucket=bucket_name, Key='kept',
+                      CopySource={'Bucket': bucket_name, 'Key': 'source'})
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+    alt_client.copy_object(Bucket=bucket_name, Key='copy', CopySource={'Bucket': bucket_name, 'Key': 'untagged'})
