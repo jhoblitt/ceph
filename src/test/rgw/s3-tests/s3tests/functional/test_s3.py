@@ -28957,3 +28957,41 @@ def test_bucket_policy_deny_copy_source_version():
         e = assert_raises(ClientError, copy, **named)
         assert _get_status_and_error_code(e.response) == (403, 'AccessDenied'), named
     copy(VersionId=old)
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_deny_copy_source_not_like_query():
+    # A Deny on every copy source a pattern does not match refuses one that only
+    # its query makes match. RGW compares the header as sent.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    for key in ['foo', 'foo.jpg']:
+        client.put_object(Bucket=bucket_name, Key=key, Body='asdf')
+    policy_document = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource, "Action": ["s3:GetObject", "s3:PutObject"]},
+            {"Effect": "Deny", "Principal": alt_principal, "Resource": resource, "Action": "s3:PutObject",
+             "Condition": {"StringNotLike": {"s3:x-amz-copy-source": bucket_name + "/*.jpg"}}},
+        ]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    def copy(source):
+        # boto3 encodes a source of its own, so the header is set as it is.
+        set_source = (lambda params, **kwargs: params['headers'].update({'x-amz-copy-source': source}))
+        alt_client.meta.events.register('before-call.s3.CopyObject', set_source)
+        try:
+            return alt_client.copy_object(Bucket=bucket_name, Key='copy', CopySource=bucket_name + '/foo.jpg')
+        finally:
+            alt_client.meta.events.unregister('before-call.s3.CopyObject', set_source)
+
+    for source in ['/foo', '/foo?x=.jpg']:
+        e = assert_raises(ClientError, copy, bucket_name + source)
+        assert _get_status_and_error_code(e.response) == (403, 'AccessDenied'), source
+    copy(bucket_name + '/foo.jpg')
