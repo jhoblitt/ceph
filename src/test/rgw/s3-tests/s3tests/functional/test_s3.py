@@ -28924,3 +28924,36 @@ def test_bucket_policy_deny_existing_tag_variable():
     e = assert_raises(ClientError, alt_client.get_object, Bucket=bucket_name, Key='theirs')
     assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
     assert _get_body(alt_client.get_object(Bucket=bucket_name, Key='other')) == 'asdf'
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_deny_copy_source_version():
+    # A Deny on a version of a copy's source refuses every copy that reads the
+    # version, named or current. RGW compares the header as sent.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+    old = client.put_object(Bucket=bucket_name, Key='foo', Body='old')['VersionId']
+    current = client.put_object(Bucket=bucket_name, Key='foo', Body='current')['VersionId']
+    policy_document = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource, "Action": ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"]},
+            {"Effect": "Deny", "Principal": alt_principal, "Resource": resource, "Action": "s3:PutObject",
+             "Condition": {"StringEquals": {"s3:x-amz-copy-source": bucket_name + "/foo?versionId=" + current}}},
+        ]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    def copy(**kwargs):
+        return alt_client.copy_object(Bucket=bucket_name, Key='copy', CopySource={'Bucket': bucket_name, 'Key': 'foo', **kwargs})
+
+    for named in [{'VersionId': current}, {}]:
+        e = assert_raises(ClientError, copy, **named)
+        assert _get_status_and_error_code(e.response) == (403, 'AccessDenied'), named
+    copy(VersionId=old)
