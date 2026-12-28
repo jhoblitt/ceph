@@ -29030,3 +29030,39 @@ def test_bucket_policy_deny_upload_part_copy_source():
     assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
     copy_part('public/foo')
     client.abort_multipart_upload(Bucket=bucket_name, Key='copy', UploadId=upload_id)
+
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_deny_request_tag_keys():
+    # A Deny on a tag key refuses each request that sets a tag of the key. RGW has
+    # no s3:RequestObjectTagKeys.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    alt_principal = {"AWS": "arn:aws:iam:::user/{}".format(get_alt_user_id())}
+    resource = "arn:aws:s3:::" + bucket_name + "/*"
+    client.put_object(Bucket=bucket_name, Key='foo', Body='asdf')
+    policy_document = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": alt_principal, "Resource": resource, "Action": ["s3:PutObject", "s3:PutObjectTagging"]},
+            {"Effect": "Deny", "Principal": alt_principal, "Resource": resource, "Action": ["s3:PutObject", "s3:PutObjectTagging"],
+             "Condition": {"ForAnyValue:StringEquals": {"s3:RequestObjectTagKeys": ["classified"]}}},
+        ]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    e = assert_raises(ClientError, alt_client.put_object, Bucket=bucket_name, Key='bar', Body='asdf',
+                      Tagging='project=a&classified=yes')
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+    alt_client.put_object(Bucket=bucket_name, Key='bar', Body='asdf', Tagging='project=a')
+
+    tags = {'TagSet': [{'Key': 'project', 'Value': 'a'}, {'Key': 'classified', 'Value': 'yes'}]}
+    e = assert_raises(ClientError, alt_client.put_object_tagging, Bucket=bucket_name, Key='foo', Tagging=tags)
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+    tags = {'TagSet': [{'Key': 'project', 'Value': 'a'}]}
+    alt_client.put_object_tagging(Bucket=bucket_name, Key='foo', Tagging=tags)
+    assert client.get_object_tagging(Bucket=bucket_name, Key='foo')['TagSet'] == tags['TagSet']
