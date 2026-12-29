@@ -29548,3 +29548,54 @@ def test_copy_object_dest_if_none_match_takes_star_only():
     assert 'old' == _get_body(client.get_object(Bucket=bucket_name, Key='dst'))
     e = assert_raises(ClientError, client.get_object, Bucket=bucket_name, Key='none')
     assert (404, 'NoSuchKey') == _get_status_and_error_code(e.response)
+
+
+@pytest.mark.versioning
+@pytest.mark.fails_on_rgw
+def test_multipart_part_version_id_ignored():
+    # UploadPart and UploadPartCopy take no versionId, so parts that name one in
+    # their query, whichever ids they name, complete to an object that reads
+    # whole, and leave a bucket that can be deleted once it is empty. RGW answers
+    # each of them and the completion 200, and then 404 to a read of the object.
+    # TODO: remove fails_on_rgw when a release has
+    # https://github.com/ceph/ceph/commit/c163de7e6c1
+    client = get_client()
+    size = 5 * 1024 * 1024
+    version_id = None
+
+    def add_version_id(**kwargs):
+        if version_id:
+            kwargs['params']['url'] += '&versionId=' + version_id
+    for event in ['UploadPart', 'UploadPartCopy']:
+        client.meta.events.register('before-call.s3.' + event, add_version_id)
+
+    src_bucket = get_new_bucket()
+    client.put_object(Bucket=src_bucket, Key='src', Body='b' * size)
+    reads, deletes = {}, {}
+    for status in [None, 'Enabled', 'Suspended']:
+        bucket_name = get_new_bucket()
+        if status:
+            check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+        if status == 'Suspended':
+            check_configure_versioning_retry(bucket_name, status, status)
+        for ids in [('oneVersionId', 'oneVersionId'), ('oneVersionId', 'anotherVersionId'), ('oneVersionId', None), (None, 'oneVersionId')]:
+            upload_id = client.create_multipart_upload(Bucket=bucket_name, Key='k')['UploadId']
+            target = {'Bucket': bucket_name, 'Key': 'k', 'UploadId': upload_id}
+            version_id = ids[0]
+            first = client.upload_part(PartNumber=1, Body='a' * size, **target)['ETag']
+            version_id = ids[1]
+            last = client.upload_part_copy(PartNumber=2, CopySource=src_bucket + '/src', **target)['CopyPartResult']['ETag']
+            parts = [{'ETag': first, 'PartNumber': 1}, {'ETag': last, 'PartNumber': 2}]
+            response = client.complete_multipart_upload(MultipartUpload={'Parts': parts}, **target)
+            try:
+                reads[status, ids] = _get_body(client.get_object(Bucket=bucket_name, Key='k')) == 'a' * size + 'b' * size
+            except ClientError as e:
+                reads[status, ids] = _get_status_and_error_code(e.response)
+            named = {'VersionId': response['VersionId']} if 'VersionId' in response else {}
+            client.delete_object(Bucket=bucket_name, Key='k', **named)
+        try:
+            deletes[status] = client.delete_bucket(Bucket=bucket_name)['ResponseMetadata']['HTTPStatusCode']
+        except ClientError as e:
+            deletes[status] = _get_status_and_error_code(e.response)
+    assert reads == {k: True for k in reads}
+    assert deletes == {None: 204, 'Enabled': 204, 'Suspended': 204}
