@@ -29277,3 +29277,118 @@ def test_bucket_policy_request_tag_keys_for_all_values():
         e = assert_raises(ClientError, write, listed)
         assert _get_status_and_error_code(e.response) == (403, 'AccessDenied'), write.__name__
         write(other)
+
+
+@pytest.mark.conditional_write
+@pytest.mark.fails_on_dbstore
+@pytest.mark.fails_on_rgw
+@pytest.mark.versioning
+def test_copy_object_dest_if_match():
+    client = get_client()
+    for versioning, size in [(None, 1), (None, 5*1024*1024), ('Enabled', 1), ('Enabled', 5*1024*1024)]:
+        bucket = get_new_bucket(client)
+        if versioning:
+            check_configure_versioning_retry(bucket, versioning, versioning)
+        body = 'a' * size
+        src_etag = client.put_object(Bucket=bucket, Key='src', Body=body)['ETag']
+        copy_source = bucket + '/src'
+
+        e = assert_raises(ClientError, client.copy_object, Bucket=bucket, Key='dst', CopySource=copy_source, CopySourceIfMatch=src_etag, IfMatch='*')
+        assert (404, 'NoSuchKey') == _get_status_and_error_code(e.response)
+        e = assert_raises(ClientError, client.copy_object, Bucket=bucket, Key='dst', CopySource=copy_source, CopySourceIfMatch=src_etag, IfMatch='badetag')
+        assert (404, 'NoSuchKey') == _get_status_and_error_code(e.response)
+
+        dst_etag = client.put_object(Bucket=bucket, Key='dst', Body='old')['ETag']
+
+        e = assert_raises(ClientError, client.copy_object, Bucket=bucket, Key='dst', CopySource=copy_source, CopySourceIfMatch=src_etag, IfMatch='badetag')
+        assert (412, 'PreconditionFailed') == _get_status_and_error_code(e.response)
+        e = assert_raises(ClientError, client.copy_object, Bucket=bucket, Key='dst', CopySource=copy_source, CopySourceIfMatch=src_etag, IfMatch=src_etag)
+        assert (412, 'PreconditionFailed') == _get_status_and_error_code(e.response)
+        assert 'old' == _get_body(client.get_object(Bucket=bucket, Key='dst'))
+        if versioning == 'Enabled':
+            assert 1 == len(client.list_object_versions(Bucket=bucket, Prefix='dst')['Versions'])
+
+        response = client.copy_object(Bucket=bucket, Key='dst', CopySource=copy_source, CopySourceIfMatch=src_etag, IfMatch=dst_etag)
+        assert 200 == response['ResponseMetadata']['HTTPStatusCode']
+        assert body == _get_body(client.get_object(Bucket=bucket, Key='dst'))
+        response = client.copy_object(Bucket=bucket, Key='dst', CopySource=copy_source, CopySourceIfMatch=src_etag, IfMatch='*')
+        assert 200 == response['ResponseMetadata']['HTTPStatusCode']
+
+        response = client.delete_object(Bucket=bucket, Key='dst')
+        if versioning:
+            assert response['DeleteMarker']
+        e = assert_raises(ClientError, client.copy_object, Bucket=bucket, Key='dst', CopySource=copy_source, CopySourceIfMatch=src_etag, IfMatch='*')
+        assert (404, 'NoSuchKey') == _get_status_and_error_code(e.response)
+        e = assert_raises(ClientError, client.copy_object, Bucket=bucket, Key='dst', CopySource=copy_source, CopySourceIfMatch=src_etag, IfMatch=src_etag)
+        assert (404, 'NoSuchKey') == _get_status_and_error_code(e.response)
+
+
+@pytest.mark.conditional_write
+@pytest.mark.fails_on_dbstore
+@pytest.mark.fails_on_rgw
+@pytest.mark.versioning
+def test_copy_object_dest_if_none_match():
+    client = get_client()
+    for versioning, size in [(None, 1), (None, 5*1024*1024), ('Enabled', 1), ('Enabled', 5*1024*1024)]:
+        bucket = get_new_bucket(client)
+        if versioning:
+            check_configure_versioning_retry(bucket, versioning, versioning)
+        body = 'a' * size
+        src_etag = client.put_object(Bucket=bucket, Key='src', Body=body)['ETag']
+        copy_source = bucket + '/src'
+
+        response = client.copy_object(Bucket=bucket, Key='dst', CopySource=copy_source, CopySourceIfNoneMatch='badetag', IfNoneMatch='*')
+        assert 200 == response['ResponseMetadata']['HTTPStatusCode']
+        assert body == _get_body(client.get_object(Bucket=bucket, Key='dst'))
+
+        e = assert_raises(ClientError, client.copy_object, Bucket=bucket, Key='dst', CopySource=copy_source, CopySourceIfNoneMatch='badetag', IfNoneMatch='*')
+        assert (412, 'PreconditionFailed') == _get_status_and_error_code(e.response)
+
+        client.put_object(Bucket=bucket, Key='dst', Body='old')
+        e = assert_raises(ClientError, client.copy_object, Bucket=bucket, Key='dst', CopySource=copy_source, CopySourceIfNoneMatch='badetag', IfNoneMatch='*')
+        assert (412, 'PreconditionFailed') == _get_status_and_error_code(e.response)
+        assert 'old' == _get_body(client.get_object(Bucket=bucket, Key='dst'))
+        if versioning == 'Enabled':
+            assert 2 == len(client.list_object_versions(Bucket=bucket, Prefix='dst')['Versions'])
+
+        response = client.delete_object(Bucket=bucket, Key='dst')
+        if versioning:
+            assert response['DeleteMarker']
+        response = client.copy_object(Bucket=bucket, Key='dst', CopySource=copy_source, CopySourceIfNoneMatch='badetag', IfNoneMatch='*')
+        assert 200 == response['ResponseMetadata']['HTTPStatusCode']
+
+
+@pytest.mark.conditional_write
+@pytest.mark.fails_on_dbstore
+@pytest.mark.fails_on_rgw
+def test_copy_object_dest_if_match_needs_get_object():
+    # the answer to If-Match tells the ETag of the destination
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    copy_source = bucket_name + '/src'
+    client.put_object(Bucket=bucket_name, Key='src', Body='new')
+    etag = client.put_object(Bucket=bucket_name, Key='dst', Body='old')['ETag']
+
+    def allow(read):
+        client.put_bucket_policy(Bucket=bucket_name, Policy=json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [
+                {"Effect": "Allow", "Principal": {"AWS": "*"}, "Action": "s3:GetObject",
+                 "Resource": ["arn:aws:s3:::" + bucket_name + "/" + key for key in read]},
+                {"Effect": "Allow", "Principal": {"AWS": "*"}, "Action": "s3:PutObject",
+                 "Resource": "arn:aws:s3:::" + bucket_name + "/dst"},
+            ]
+        }))
+
+    allow(['src'])
+    for condition in [etag, '"badetag"', '*']:
+        e = assert_raises(ClientError, alt_client.copy_object, Bucket=bucket_name, Key='dst', CopySource=copy_source, IfMatch=condition)
+        assert (403, 'AccessDenied') == _get_status_and_error_code(e.response)
+    e = assert_raises(ClientError, alt_client.copy_object, Bucket=bucket_name, Key='dst', CopySource=copy_source, IfNoneMatch='*')
+    assert (412, 'PreconditionFailed') == _get_status_and_error_code(e.response)
+    assert 'old' == _get_body(client.get_object(Bucket=bucket_name, Key='dst'))
+
+    allow(['src', 'dst'])
+    alt_client.copy_object(Bucket=bucket_name, Key='dst', CopySource=copy_source, IfMatch=etag)
+    assert 'new' == _get_body(client.get_object(Bucket=bucket_name, Key='dst'))
