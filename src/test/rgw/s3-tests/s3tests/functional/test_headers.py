@@ -1763,10 +1763,10 @@ def test_sigv4_empty_chunked_upload_with_chunked_transfer_encoding():
 @pytest.mark.checksum
 @pytest.mark.fails_on_rgw
 def test_trailer_list_repeated_header_refused_on_every_route():
-    # Two X-Amz-Trailer headers are one list to HTTP. A gateway that reads the
-    # last alone stores the object without comparing the checksum trailer the
-    # earlier one declares, so the request is refused and nothing is stored,
-    # however it is signed. RGW reads the last header alone and answers 200.
+    # A request that sends the X-Amz-Trailer header twice is refused and nothing
+    # is stored, whether it is anonymous, signs its payload's hash or leaves the
+    # payload unsigned. The same request with the header once is served, though
+    # its body carries no trailer. RGW reads the last header and answers 200.
     bucket = get_new_bucket()
     client = get_client()
     client.put_bucket_acl(Bucket=bucket, ACL='public-read-write')
@@ -1816,3 +1816,51 @@ def test_trailer_list_repeated_header_refused_on_every_route():
     # the listing, as the anonymous user's object is not the bucket owner's to read
     stored = {o['Key']: o['Size'] for o in client.list_objects(Bucket=bucket)['Contents']}
     assert stored == {'once-' + route: 3 for route in routes}
+
+@pytest.mark.checksum
+@pytest.mark.fails_on_rgw
+def test_trailer_list_repeated_header_never_drops_a_checksum():
+    # The trailer of this upload holds a wrong checksum, which an X-Amz-Trailer
+    # header names. A second one that names another trailer must not hide it: a
+    # gateway that reads the last header alone stores the object, its checksum
+    # never compared, as RGW does.
+    bucket = get_new_bucket()
+    client = get_client()
+    scheme, host, port = _x38_host_port()
+
+    def put(key, crc32, lists):
+        signer = _get_s3sigv4_signer()
+        signer.payload = lambda request: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER'
+        req = AWSRequest(method='PUT', url=get_config_endpoint() + '/' + bucket + '/' + key,
+                         headers={'Content-Encoding': 'aws-chunked',
+                                  'X-Amz-Decoded-Content-Length': '3',
+                                  'X-Amz-Sdk-Checksum-Algorithm': 'CRC32',
+                                  'X-Amz-Trailer': lists[-1]})
+        signer.add_auth(req)
+        body = ('3\r\nbar\r\n0\r\nx-amz-checksum-crc32:' + crc32 + '\r\n\r\n').encode()
+        # http.client sends a repeated header, which requests cannot
+        if scheme == 'https':
+            import ssl
+            ctx = None if get_config_ssl_verify() else ssl._create_unverified_context()
+            conn = http.client.HTTPSConnection(host, port, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(host, port)
+        try:
+            conn.putrequest('PUT', '/' + bucket + '/' + key, skip_accept_encoding=True)
+            for value in lists[:-1]:
+                conn.putheader('X-Amz-Trailer', value)
+            for k, v in req.headers.items():
+                if k.lower() != 'content-length':
+                    conn.putheader(k, v)
+            conn.putheader('Content-Length', str(len(body)))
+            conn.endheaders(body)
+            resp = conn.getresponse()
+            resp.read()
+        finally:
+            conn.close()
+        return resp.status
+
+    assert put('right', 'dv+Mqg==', ['x-amz-checksum-crc32']) == 200
+    assert client.get_object(Bucket=bucket, Key='right')['Body'].read() == b'bar'
+    assert put('wrong', 'DUoRhQ==', ['x-amz-checksum-crc32', 'x-amz-meta-note']) == 400
+    assert [o['Key'] for o in client.list_objects(Bucket=bucket)['Contents']] == ['right']
