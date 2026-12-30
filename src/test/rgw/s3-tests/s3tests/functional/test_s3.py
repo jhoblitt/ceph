@@ -29932,3 +29932,111 @@ def test_restrict_public_anonymous_user_principal():
     client.put_public_access_block(Bucket=bucket_name, PublicAccessBlockConfiguration=access_conf)
     check_access_denied(unauthenticated_client.get_object, Bucket=bucket_name, Key='foo')
     assert _get_body(client.get_object(Bucket=bucket_name, Key='foo')) == 'bar'
+
+
+@pytest.mark.checksum
+@pytest.mark.fails_on_dbstore
+@pytest.mark.fails_on_rgw
+def test_multipart_complete_wrong_part_checksum():
+    # a completion whose part names another SHA256 than the part's is refused as
+    # one whose ETag is not the part's, and the upload still completes. An element
+    # of another algorithm than the upload's is refused whatever its value. RGW
+    # reads no checksum of a part, and completes the upload
+    import binascii
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = 'k'
+    body = b'a' * 1024
+    sha256 = base64.b64encode(hashlib.sha256(body).digest()).decode()
+    other = base64.b64encode(hashlib.sha256(b'other').digest()).decode()
+    crc32 = base64.b64encode(binascii.crc32(body).to_bytes(4, 'big')).decode()
+    upload_id = client.create_multipart_upload(Bucket=bucket_name, Key=key, ChecksumAlgorithm='SHA256')['UploadId']
+    target = {'Bucket': bucket_name, 'Key': key, 'UploadId': upload_id}
+    part = client.upload_part(PartNumber=1, Body=body, ChecksumAlgorithm='SHA256', ChecksumSHA256=sha256, **target)
+    for checksum, code in [
+            ({'ChecksumSHA256': other}, 'InvalidPart'),
+            ({'ChecksumCRC32': crc32}, 'BadDigest'),
+            ({'ChecksumSHA256': 'bad'}, 'InvalidArgument'),
+            ({'ChecksumSHA256': sha256, 'ChecksumCRC32': crc32}, 'InvalidArgument')]:
+        parts = [{'ETag': part['ETag'], 'PartNumber': 1, **checksum}]
+        e = assert_raises(ClientError, client.complete_multipart_upload, MultipartUpload={'Parts': parts}, **target)
+        assert (400, code) == _get_status_and_error_code(e.response)
+        e = assert_raises(ClientError, client.head_object, Bucket=bucket_name, Key=key)
+        assert 404 == _get_status(e.response)
+    parts = [{'ETag': part['ETag'], 'PartNumber': 1, 'ChecksumSHA256': sha256}]
+    client.complete_multipart_upload(MultipartUpload={'Parts': parts}, **target)
+    assert body == client.get_object(Bucket=bucket_name, Key=key)['Body'].read()
+
+
+@pytest.mark.checksum
+@pytest.mark.fails_on_dbstore
+@pytest.mark.fails_on_rgw
+def test_multipart_complete_wrong_part_checksum_undeclared_algorithm():
+    # an upload begun without a checksum algorithm takes parts sent with one, and
+    # a completion that names another value than a part was sent with is refused
+    # as one whose ETag is not the part's. An empty element is no checksum. RGW
+    # reads no checksum of a part, and completes the upload
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = 'k'
+    body = b'a' * 1024
+    sha256 = base64.b64encode(hashlib.sha256(body).digest()).decode()
+    other = base64.b64encode(hashlib.sha256(b'other').digest()).decode()
+    for right in (sha256, ''):
+        upload_id = client.create_multipart_upload(Bucket=bucket_name, Key=key)['UploadId']
+        target = {'Bucket': bucket_name, 'Key': key, 'UploadId': upload_id}
+        part = client.upload_part(PartNumber=1, Body=body, ChecksumAlgorithm='SHA256', ChecksumSHA256=sha256, **target)
+        parts = [{'ETag': part['ETag'], 'PartNumber': 1, 'ChecksumSHA256': other}]
+        e = assert_raises(ClientError, client.complete_multipart_upload, MultipartUpload={'Parts': parts}, **target)
+        assert (400, 'InvalidPart') == _get_status_and_error_code(e.response)
+        parts = [{'ETag': part['ETag'], 'PartNumber': 1, 'ChecksumSHA256': right}]
+        client.complete_multipart_upload(MultipartUpload={'Parts': parts}, **target)
+        assert body == client.get_object(Bucket=bucket_name, Key=key)['Body'].read()
+
+
+@pytest.mark.checksum
+@pytest.mark.fails_on_dbstore
+@pytest.mark.fails_on_rgw
+def test_multipart_complete_names_10000_part_checksums():
+    # a completion that names 10,000 parts, as many as an upload may have, with a
+    # SHA256 each is read whole, and refused here for the parts, which were not
+    # uploaded. RGW reads 1 MiB of it by default and answers 416 InvalidRange
+    bucket_name = get_new_bucket()
+    client = get_client()
+    sha256 = base64.b64encode(hashlib.sha256(b'other').digest()).decode()
+    etag = '"%s"' % hashlib.md5(b'other').hexdigest()
+    upload_id = client.create_multipart_upload(Bucket=bucket_name, Key='k', ChecksumAlgorithm='SHA256')['UploadId']
+    target = {'Bucket': bucket_name, 'Key': 'k', 'UploadId': upload_id}
+    client.upload_part(PartNumber=1, Body=b'body', ChecksumAlgorithm='SHA256', **target)
+    parts = [{'ETag': etag, 'PartNumber': n, 'ChecksumSHA256': sha256} for n in range(1, 10001)]
+    e = assert_raises(ClientError, client.complete_multipart_upload, MultipartUpload={'Parts': parts}, **target)
+    assert (400, 'InvalidPart') == _get_status_and_error_code(e.response)
+
+
+@pytest.mark.fails_on_dbstore
+@pytest.mark.fails_on_rgw
+def test_multipart_empty_last_part():
+    # the last part of an upload has no minimum size, so one without bytes
+    # completes in every storage class, and is counted and read like the others.
+    # RGW refuses the completion with InvalidPart in a class that compresses, and
+    # elsewhere counts one part fewer than the ETag and answers InvalidPart to a
+    # read of the last
+    bucket_name = get_new_bucket()
+    client = get_client()
+    size = 5 * 1024 * 1024
+    bodies = [b'a' * size, b'b' * size, b'']
+    answers = {}
+    classes = [{}] + [{'StorageClass': sc} for sc in configured_storage_classes()]
+    for i, storage_class in enumerate(classes):
+        key = 'k%d' % i
+        upload_id = client.create_multipart_upload(Bucket=bucket_name, Key=key, **storage_class)['UploadId']
+        target = {'Bucket': bucket_name, 'Key': key, 'UploadId': upload_id}
+        parts = [{'PartNumber': n, 'ETag': client.upload_part(PartNumber=n, Body=body, **target)['ETag']} for n, body in enumerate(bodies, 1)]
+        try:
+            etag = client.complete_multipart_upload(MultipartUpload={'Parts': parts}, **target)['ETag']
+            assert b''.join(bodies) == client.get_object(Bucket=bucket_name, Key=key)['Body'].read()
+            last = client.get_object(Bucket=bucket_name, Key=key, PartNumber=3)
+            answers[key] = (etag.strip('"')[-2:], last['PartsCount'], last['Body'].read())
+        except ClientError as e:
+            answers[key] = _get_status_and_error_code(e.response)
+    assert answers == {k: ('-3', 3, b'') for k in answers}
