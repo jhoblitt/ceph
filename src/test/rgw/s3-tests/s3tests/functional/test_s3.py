@@ -29725,3 +29725,179 @@ def test_multipart_part_version_id_ignored():
             deletes[status] = _get_status_and_error_code(e.response)
     assert reads == {k: True for k in reads}
     assert deletes == {None: 204, 'Enabled': 204, 'Suspended': 204}
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_allow_stringnotequals_of_two_values():
+    # An Allow under StringNotEquals of two values grants a request whose value is
+    # neither, and none whose value is either. RGW at v19.2.7 holds the operator
+    # where one of the values differs, and serves all three. v20.2.4 refuses the
+    # two.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+    request_headers = {}
+    lf = (lambda **kwargs: kwargs['params']['headers'].update(request_headers))
+    alt_client.meta.events.register('before-call.s3.GetObject', lf)
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    policy_document = make_json_policy("s3:GetObject", resource, conditions={"StringNotEquals": {"aws:Referer": ["one", "two"]}})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+    request_headers['referer'] = 'three'
+    assert _get_body(alt_client.get_object(Bucket=bucket_name, Key='foo')) == 'bar'
+    for referer in ['one', 'two']:
+        request_headers['referer'] = referer
+        e = assert_raises(ClientError, alt_client.get_object, Bucket=bucket_name, Key='foo')
+        assert _get_status_and_error_code(e.response) == (403, 'AccessDenied'), referer
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_deny_stringnotequals_of_two_values():
+    # A Deny under StringNotEquals of two values serves a request whose value is
+    # either, and refuses every other. RGW at v19.2.7 holds the operator where one
+    # of the values differs, and refuses all three. v20.2.4 serves the two.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+    request_headers = {}
+    lf = (lambda **kwargs: kwargs['params']['headers'].update(request_headers))
+    client.meta.events.register('before-call.s3.GetObject', lf)
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    policy_document = make_json_policy("s3:GetObject", resource, effect="Deny", conditions={"StringNotEquals": {"aws:Referer": ["one", "two"]}})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+    request_headers['referer'] = 'three'
+    e = assert_raises(ClientError, client.get_object, Bucket=bucket_name, Key='foo')
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+    for referer in ['one', 'two']:
+        request_headers['referer'] = referer
+        assert _get_body(client.get_object(Bucket=bucket_name, Key='foo')) == 'bar', referer
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_allow_stringnotequals_of_a_value_and_a_variable():
+    # An Allow under StringNotEquals of a value and a policy variable grants no
+    # request whose value is either. RGW reads the variable alone in place of every
+    # value listed, and serves the one that sends the listed value.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+    request_headers = {}
+    lf = (lambda **kwargs: kwargs['params']['headers'].update(request_headers))
+    alt_client.meta.events.register('before-call.s3.GetObject', lf)
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    policy_document = make_json_policy("s3:GetObject", resource, conditions={"StringNotEquals": {"aws:Referer": ["one", "${aws:username}"]}})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+    request_headers['referer'] = 'two'
+    assert _get_body(alt_client.get_object(Bucket=bucket_name, Key='foo')) == 'bar'
+    for referer in [get_alt_user_id().split('$')[-1], 'one']:
+        request_headers['referer'] = referer
+        e = assert_raises(ClientError, alt_client.get_object, Bucket=bucket_name, Key='foo')
+        assert _get_status_and_error_code(e.response) == (403, 'AccessDenied'), referer
+
+
+@pytest.mark.bucket_policy
+def test_bucket_policy_deny_notprincipal():
+    # S3 takes NotPrincipal in a Deny, where it refuses it in an Allow
+    # (test_bucket_policy_allow_notprincipal). The Deny refuses everyone but the
+    # user it names.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    tenant, _, user = get_alt_user_id().rpartition('$')
+    policy_document = json.dumps(
+    {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": resource},
+            {"Effect": "Deny", "NotPrincipal": {"AWS": "arn:aws:iam::{}:user/{}".format(tenant, user)},
+             "Action": "s3:GetObject", "Resource": resource}
+        ]
+    })
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+    assert _get_body(get_alt_client().get_object(Bucket=bucket_name, Key='foo')) == 'bar'
+    for refused in [client, get_unauthenticated_client()]:
+        e = assert_raises(ClientError, refused.get_object, Bucket=bucket_name, Key='foo')
+        assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_allow_boolifexists_secure_transport_over_http():
+    # S3's request context holds aws:SecureTransport false for a request not sent
+    # over TLS, so an Allow under BoolIfExists aws:SecureTransport true does not
+    # grant one. RGW leaves the key out, IfExists holds on its absence, and RGW
+    # serves the request.
+    if get_config_is_secure():
+        pytest.skip('the suite runs over TLS, which the Allow grants')
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    policy_document = make_json_policy("s3:GetObject", resource, conditions={"BoolIfExists": {"aws:SecureTransport": "true"}})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+    e = assert_raises(ClientError, get_alt_client().get_object, Bucket=bucket_name, Key='foo')
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_deny_userid_anonymous():
+    # The aws:userid of an anonymous request is anonymous, so a Deny under
+    # StringEquals aws:userid anonymous refuses it and serves a signed one. RGW sets
+    # the key for no user before v21.2.0, and serves both.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    allow = Statement("s3:GetObject", resource)
+    deny = Statement("s3:GetObject", resource, effect="Deny", condition={"StringEquals": {"aws:userid": "anonymous"}})
+    policy_document = Policy().add_statement(allow).add_statement(deny).to_json()
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+    assert _get_body(get_alt_client().get_object(Bucket=bucket_name, Key='foo')) == 'bar'
+    e = assert_raises(ClientError, get_unauthenticated_client().get_object, Bucket=bucket_name, Key='foo')
+    assert _get_status_and_error_code(e.response) == (403, 'AccessDenied')
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_bucket_policy_deny_date_greater_than_utc_offset():
+    # A Date operator takes the W3C forms of ISO 8601, an offset from UTC among
+    # them: a Deny under DateGreaterThan of a time an hour past refuses the request
+    # and one of a time an hour ahead serves it, in whichever offset it is written.
+    # RGW reads a time that ends in Z alone, skips the others and serves both.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    for hours in [9, 0, -7]:
+        zone = datetime.timezone(datetime.timedelta(hours=hours))
+        for ahead in [-1, 1]:
+            when = datetime.datetime.now(zone).replace(microsecond=0) + datetime.timedelta(hours=ahead)
+            policy_document = make_json_policy("s3:GetObject", resource, effect="Deny",
+                                               conditions={"DateGreaterThan": {"aws:CurrentTime": when.isoformat()}})
+            client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+            if ahead > 0:
+                assert _get_body(client.get_object(Bucket=bucket_name, Key='foo')) == 'bar', when.isoformat()
+                continue
+            e = assert_raises(ClientError, client.get_object, Bucket=bucket_name, Key='foo')
+            assert _get_status_and_error_code(e.response) == (403, 'AccessDenied'), when.isoformat()
+
+
+@pytest.mark.bucket_policy
+def test_bucket_policy_deny_date_greater_than_lower_case_z():
+    # The W3C forms write the zone designator Z in upper case, so a time that ends
+    # in z is none, and a Deny under DateGreaterThan of one refuses no request.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    when = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)
+    policy_document = make_json_policy("s3:GetObject", resource, effect="Deny",
+                                       conditions={"DateGreaterThan": {"aws:CurrentTime": when.strftime('%Y-%m-%dT%H:%M:%Sz')}})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+    assert _get_body(client.get_object(Bucket=bucket_name, Key='foo')) == 'bar'
