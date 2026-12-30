@@ -6379,6 +6379,132 @@ def test_versioning_suspended_large_copy_to_itself_beside_delete_null_version():
         client.delete_object(Bucket=bucket_name, Key=key, VersionId='null')
     assert kept == []
 
+@pytest.mark.versioning
+def test_versioning_suspended_put_of_same_bytes_beside_delete():
+    # A put with If-None-Match: * that is answered 200 found the object gone, so
+    # it comes after the delete that is still to answer, and what it stored stays
+    # though it has the bytes of what the delete removed.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    check_configure_versioning_retry(bucket_name, "Suspended", "Suspended")
+    rounds = 60
+
+    def delete(key):
+        return client.delete_object(Bucket=bucket_name, Key=key)
+
+    took = []
+    for _ in range(5):
+        client.put_object(Bucket=bucket_name, Key='timed', Body='same bytes')
+        began = time.monotonic()
+        delete('timed')
+        took.append(time.monotonic() - began)
+    took = sorted(took)[2]
+
+    lost = []
+    for i in range(rounds):
+        key = 'key%d' % i
+        client.put_object(Bucket=bucket_name, Key=key, Body='same bytes', Metadata={'write': 'first'})
+        barrier = threading.Barrier(2)
+        answers = {}
+
+        def puts():
+            barrier.wait()
+            time.sleep(took * (i % 12) / 12)
+            while answers.get('put') != 200:
+                over = 'delete' in answers
+                try:
+                    client.put_object(Bucket=bucket_name, Key=key, Body='same bytes', IfNoneMatch='*', Metadata={'write': 'second'})
+                    answers['put'] = 200
+                except ClientError as e:
+                    answers['put'] = _get_status(e.response)
+                if over:
+                    break
+
+        def deletes():
+            barrier.wait()
+            try:
+                answers['delete'] = delete(key)['ResponseMetadata']['HTTPStatusCode']
+            except ClientError as e:
+                answers['delete'] = _get_status(e.response)
+
+        threads = [threading.Thread(target=t) for t in (puts, deletes)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert answers['put'] in (200, 409, 412, 503)
+        if answers['put'] != 200:
+            continue
+        try:
+            assert client.head_object(Bucket=bucket_name, Key=key)['Metadata'] == {'write': 'second'}
+        except ClientError as e:
+            assert _get_status(e.response) == 404
+            lost.append((key, answers))
+    assert lost == []
+
+@pytest.mark.versioning
+def test_versioning_suspended_put_of_same_bytes_beside_delete_null_version():
+    # A put with If-None-Match: * that is answered 200 found the object gone, so
+    # it comes after the delete that is still to answer, and what it stored stays
+    # though it has the bytes of what the delete removed.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    check_configure_versioning_retry(bucket_name, "Suspended", "Suspended")
+    rounds = 60
+
+    def delete(key):
+        return client.delete_object(Bucket=bucket_name, Key=key, VersionId='null')
+
+    took = []
+    for _ in range(5):
+        client.put_object(Bucket=bucket_name, Key='timed', Body='same bytes')
+        began = time.monotonic()
+        delete('timed')
+        took.append(time.monotonic() - began)
+    took = sorted(took)[2]
+
+    lost = []
+    for i in range(rounds):
+        key = 'key%d' % i
+        client.put_object(Bucket=bucket_name, Key=key, Body='same bytes', Metadata={'write': 'first'})
+        barrier = threading.Barrier(2)
+        answers = {}
+
+        def puts():
+            barrier.wait()
+            time.sleep(took * (i % 12) / 12)
+            while answers.get('put') != 200:
+                over = 'delete' in answers
+                try:
+                    client.put_object(Bucket=bucket_name, Key=key, Body='same bytes', IfNoneMatch='*', Metadata={'write': 'second'})
+                    answers['put'] = 200
+                except ClientError as e:
+                    answers['put'] = _get_status(e.response)
+                if over:
+                    break
+
+        def deletes():
+            barrier.wait()
+            try:
+                answers['delete'] = delete(key)['ResponseMetadata']['HTTPStatusCode']
+            except ClientError as e:
+                answers['delete'] = _get_status(e.response)
+
+        threads = [threading.Thread(target=t) for t in (puts, deletes)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert answers['put'] in (200, 409, 412, 503)
+        if answers['put'] != 200:
+            continue
+        try:
+            assert client.head_object(Bucket=bucket_name, Key=key)['Metadata'] == {'write': 'second'}
+        except ClientError as e:
+            assert _get_status(e.response) == 404
+            lost.append((key, answers))
+    assert lost == []
+
 @pytest.mark.fails_on_dbstore
 def test_object_copy_diff_bucket():
     bucket_name1 = get_new_bucket()
