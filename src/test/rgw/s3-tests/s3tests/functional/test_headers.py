@@ -1864,3 +1864,37 @@ def test_trailer_list_repeated_header_never_drops_a_checksum():
     assert client.get_object(Bucket=bucket, Key='right')['Body'].read() == b'bar'
     assert put('wrong', 'DUoRhQ==', ['x-amz-checksum-crc32', 'x-amz-meta-note']) == 400
     assert [o['Key'] for o in client.list_objects(Bucket=bucket)['Contents']] == ['right']
+
+@pytest.mark.fails_on_rgw
+def test_sigv4_chunked_upload_longer_than_its_decoded_length_refused():
+    # The chunks of each request carry more than its decoded length says. A
+    # gateway that stores what the length holds and answers 200 has lost the
+    # rest of what the client sent, as RGW does.
+    bucket = get_new_bucket()
+    client = get_client()
+    signer = _get_s3sigv4_signer()
+    signer.payload = lambda request: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER'
+
+    def put(target, length, body):
+        req = AWSRequest(method='PUT', url=get_config_endpoint() + '/' + bucket + '/' + target,
+                         headers={'Content-Encoding': 'aws-chunked',
+                                  'X-Amz-Decoded-Content-Length': str(length),
+                                  'X-Amz-Trailer': 'x-amz-meta-note'})
+        signer.add_auth(req)
+        # requests sends an iterator with a chunked transfer encoding
+        return requests.put(req.url, headers=dict(req.headers), data=iter([body]), verify=get_config_ssl_verify()).status_code
+
+    in_one = b'b\r\nhello world\r\n0\r\nx-amz-meta-note:n\r\n\r\n'
+    in_two = b'5\r\nhello\r\n6\r\n world\r\n0\r\nx-amz-meta-note:n\r\n\r\n'
+    assert put('whole', 11, in_two) == 200
+    assert client.get_object(Bucket=bucket, Key='whole')['Body'].read() == b'hello world'
+
+    upload_id = client.create_multipart_upload(Bucket=bucket, Key='mp')['UploadId']
+    answers = {}
+    for name, body in {'one chunk': in_one, 'two chunks': in_two}.items():
+        for length in [0, 5, 10]:
+            answers[name, length, 'object'] = put('cut', length, body)
+            answers[name, length, 'part'] = put('mp?partNumber=1&uploadId=' + upload_id, length, body)
+    assert answers == {k: 400 for k in answers}
+    assert [o['Key'] for o in client.list_objects(Bucket=bucket)['Contents']] == ['whole']
+    assert 'Parts' not in client.list_parts(Bucket=bucket, Key='mp', UploadId=upload_id)
