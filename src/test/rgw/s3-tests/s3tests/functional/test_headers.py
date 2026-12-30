@@ -1723,3 +1723,96 @@ def test_sigv4_delete_with_chunked_transfer_encoding():
     assert delete('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855') == (204, None)
     e = assert_raises(ClientError, client.head_object, Bucket=bucket, Key='key')
     assert _get_status(e.response) == 404
+
+@pytest.mark.auth_aws4
+@pytest.mark.checksum
+def test_sigv4_empty_chunked_upload_with_chunked_transfer_encoding():
+    # An SDK that streams its payload sends an empty one with a chunked
+    # Transfer-Encoding, no Content-Length and a decoded length of 0, which is
+    # the length S3 asks of a request in this form. The object is stored, and
+    # its checksum is the empty payload's.
+    bucket = get_new_bucket()
+    client = get_client()
+    signer = _get_s3sigv4_signer()
+    signer.payload = lambda request: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER'
+
+    def put(target, crc32):
+        req = AWSRequest(method='PUT', url=get_config_endpoint() + '/' + bucket + '/' + target,
+                         headers={'Content-Encoding': 'aws-chunked',
+                                  'X-Amz-Decoded-Content-Length': '0',
+                                  'X-Amz-Sdk-Checksum-Algorithm': 'CRC32',
+                                  'X-Amz-Trailer': 'x-amz-checksum-crc32'})
+        signer.add_auth(req)
+        # requests sends an iterator with a chunked transfer encoding
+        body = iter([('0\r\nx-amz-checksum-crc32:' + crc32 + '\r\n\r\n').encode()])
+        resp = requests.put(req.url, headers=dict(req.headers), data=body, verify=get_config_ssl_verify())
+        code = ET.fromstring(resp.content).findtext('Code') if resp.content else None
+        return resp.status_code, code
+
+    assert put('key', 'AAAAAA==') == (200, None)
+    response = client.get_object(Bucket=bucket, Key='key')
+    assert response['ContentLength'] == 0
+    assert response['Body'].read() == b''
+    assert put('wrong', 'DUoRhQ==') == (400, 'BadDigest')
+
+    upload_id = client.create_multipart_upload(Bucket=bucket, Key='mp')['UploadId']
+    assert put('mp?partNumber=1&uploadId=' + upload_id, 'AAAAAA==') == (200, None)
+    parts = client.list_parts(Bucket=bucket, Key='mp', UploadId=upload_id)['Parts']
+    assert [(p['PartNumber'], p['Size']) for p in parts] == [(1, 0)]
+
+@pytest.mark.checksum
+@pytest.mark.fails_on_rgw
+def test_trailer_list_repeated_header_refused_on_every_route():
+    # Two X-Amz-Trailer headers are one list to HTTP. A gateway that reads the
+    # last alone stores the object without comparing the checksum trailer the
+    # earlier one declares, so the request is refused and nothing is stored,
+    # however it is signed. RGW reads the last header alone and answers 200.
+    bucket = get_new_bucket()
+    client = get_client()
+    client.put_bucket_acl(Bucket=bucket, ACL='public-read-write')
+    scheme, host, port = _x38_host_port()
+
+    def signed(key, payload):
+        signer = _get_s3sigv4_signer()
+        signer.payload = lambda request: payload
+        req = AWSRequest(method='PUT', url=get_config_endpoint() + '/' + bucket + '/' + key, data=b'bar',
+                         headers={'X-Amz-Trailer': 'x-amz-meta-note'})
+        signer.add_auth(req)
+        return req.headers.items()
+
+    def put(key, headers, extra):
+        # http.client sends a repeated header, which requests cannot
+        if scheme == 'https':
+            import ssl
+            ctx = None if get_config_ssl_verify() else ssl._create_unverified_context()
+            conn = http.client.HTTPSConnection(host, port, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(host, port)
+        try:
+            conn.putrequest('PUT', '/' + bucket + '/' + key, skip_accept_encoding=True)
+            for value in extra:
+                conn.putheader('X-Amz-Trailer', value)
+            for k, v in headers:
+                if k.lower() != 'content-length':
+                    conn.putheader(k, v)
+            conn.putheader('Content-Length', '3')
+            conn.endheaders(b'bar')
+            resp = conn.getresponse()
+            content = resp.read()
+        finally:
+            conn.close()
+        return resp.status, ET.fromstring(content).findtext('Code') if content else None
+
+    routes = {
+        'anonymous': lambda key: [('X-Amz-Trailer', 'x-amz-meta-note')],
+        'one-chunk': lambda key: signed(key, 'fcde2b2edba56bf408601fb721fe9b5c338d10ee429ea04fae5511b68fbf8fb9'),
+        'unsigned-payload': lambda key: signed(key, 'UNSIGNED-PAYLOAD'),
+    }
+    answers = {}
+    for route, headers in routes.items():
+        assert put('once-' + route, headers('once-' + route), []) == (200, None)
+        answers[route] = put('twice-' + route, headers('twice-' + route), ['x-amz-checksum-crc32'])
+    assert answers == {route: (400, 'InvalidArgument') for route in routes}
+    # the listing, as the anonymous user's object is not the bucket owner's to read
+    stored = {o['Key']: o['Size'] for o in client.list_objects(Bucket=bucket)['Contents']}
+    assert stored == {'once-' + route: 3 for route in routes}
