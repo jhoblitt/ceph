@@ -6157,13 +6157,16 @@ def test_versioning_suspended_copy_to_itself_null_version_with_metadata():
         assert [(v['VersionId'], v['IsLatest']) for v in versions] == [('null', True), (old, False)]
         assert _get_body(client.get_object(Bucket=bucket_name, Key=key, VersionId=old)) == 'old'
 
-def _copies_to_itself_beside_delete(size, **named):
+@pytest.mark.versioning
+@pytest.mark.fails_on_rgw
+def test_versioning_suspended_copy_to_itself_beside_delete():
     # A copy of an object onto itself can only have read the object before the
     # delete that overlaps it. Once both have answered and the delete with 204,
     # the null version is gone. The copy may be refused.
     bucket_name = get_new_bucket()
     client = get_client()
     check_configure_versioning_retry(bucket_name, "Suspended", "Suspended")
+    size = 3
     rounds = 60
 
     def copy(key):
@@ -6201,7 +6204,7 @@ def _copies_to_itself_beside_delete(size, **named):
             barrier.wait()
             time.sleep(max(0, after))
             try:
-                answers['delete'] = client.delete_object(Bucket=bucket_name, Key=key, **named)['ResponseMetadata']['HTTPStatusCode']
+                answers['delete'] = client.delete_object(Bucket=bucket_name, Key=key)['ResponseMetadata']['HTTPStatusCode']
             except ClientError as e:
                 answers['delete'] = _get_status(e.response)
 
@@ -6230,18 +6233,151 @@ def _copies_to_itself_beside_delete(size, **named):
 
 @pytest.mark.versioning
 @pytest.mark.fails_on_rgw
-def test_versioning_suspended_copy_to_itself_beside_delete():
-    _copies_to_itself_beside_delete(3)
-
-@pytest.mark.versioning
-@pytest.mark.fails_on_rgw
 def test_versioning_suspended_copy_to_itself_beside_delete_null_version():
-    _copies_to_itself_beside_delete(3, VersionId='null')
+    # A copy of an object onto itself can only have read the object before the
+    # delete that overlaps it. Once both have answered and the delete with 204,
+    # the null version is gone. The copy may be refused.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    check_configure_versioning_retry(bucket_name, "Suspended", "Suspended")
+    size = 3
+    rounds = 60
+
+    def copy(key):
+        return client.copy_object(Bucket=bucket_name, Key=key, CopySource={'Bucket': bucket_name, 'Key': key, 'VersionId': 'null'},
+                                  Metadata={'foo': 'bar'}, MetadataDirective='REPLACE')
+
+    # How long a copy takes here: the deletes begin from that long before the
+    # copy until its end.
+    client.put_object(Bucket=bucket_name, Key='timed', Body=os.urandom(size))
+    took = []
+    for _ in range(5):
+        began = time.monotonic()
+        copy('timed')
+        took.append(time.monotonic() - began)
+    took = sorted(took)[2]
+
+    kept = []
+    for i in range(rounds):
+        key = 'key%d' % i
+        client.put_object(Bucket=bucket_name, Key=key, Body=os.urandom(size))
+        after = took * (i % 20 - 10) / 10
+        barrier = threading.Barrier(2)
+        answers = {}
+
+        def copies():
+            barrier.wait()
+            time.sleep(max(0, -after))
+            try:
+                copy(key)
+                answers['copy'] = 200
+            except ClientError as e:
+                answers['copy'] = _get_status(e.response)
+
+        def deletes():
+            barrier.wait()
+            time.sleep(max(0, after))
+            try:
+                answers['delete'] = client.delete_object(Bucket=bucket_name, Key=key, VersionId='null')['ResponseMetadata']['HTTPStatusCode']
+            except ClientError as e:
+                answers['delete'] = _get_status(e.response)
+
+        threads = [threading.Thread(target=t) for t in (copies, deletes)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert answers['copy'] in (200, 400, 404, 409, 503)
+        if answers['delete'] != 204:
+            continue
+        listed = client.list_object_versions(Bucket=bucket_name, Prefix=key).get('Versions', [])
+        if [v for v in listed if v['Key'] == key]:
+            kept.append((key, answers, 'listed'))
+        for read in ({}, {'VersionId': 'null'}):
+            try:
+                client.head_object(Bucket=bucket_name, Key=key, **read)
+                kept.append((key, answers, read))
+            except ClientError as e:
+                assert _get_status(e.response) in (404, 405)
+    # RGW leaves some in no list, which would hold up the bucket's deletion.
+    for key in ['key%d' % i for i in range(rounds)] if kept else []:
+        client.put_object(Bucket=bucket_name, Key=key, Body='listed again')
+        client.delete_object(Bucket=bucket_name, Key=key, VersionId='null')
+    assert kept == []
 
 @pytest.mark.versioning
 @pytest.mark.fails_on_rgw
 def test_versioning_suspended_large_copy_to_itself_beside_delete_null_version():
-    _copies_to_itself_beside_delete(9 * 1024 * 1024, VersionId='null')
+    # A copy of an object onto itself can only have read the object before the
+    # delete that overlaps it. Once both have answered and the delete with 204,
+    # the null version is gone. The copy may be refused.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    check_configure_versioning_retry(bucket_name, "Suspended", "Suspended")
+    size = 9 * 1024 * 1024
+    rounds = 60
+
+    def copy(key):
+        return client.copy_object(Bucket=bucket_name, Key=key, CopySource={'Bucket': bucket_name, 'Key': key, 'VersionId': 'null'},
+                                  Metadata={'foo': 'bar'}, MetadataDirective='REPLACE')
+
+    # How long a copy takes here: the deletes begin from that long before the
+    # copy until its end.
+    client.put_object(Bucket=bucket_name, Key='timed', Body=os.urandom(size))
+    took = []
+    for _ in range(5):
+        began = time.monotonic()
+        copy('timed')
+        took.append(time.monotonic() - began)
+    took = sorted(took)[2]
+
+    kept = []
+    for i in range(rounds):
+        key = 'key%d' % i
+        client.put_object(Bucket=bucket_name, Key=key, Body=os.urandom(size))
+        after = took * (i % 20 - 10) / 10
+        barrier = threading.Barrier(2)
+        answers = {}
+
+        def copies():
+            barrier.wait()
+            time.sleep(max(0, -after))
+            try:
+                copy(key)
+                answers['copy'] = 200
+            except ClientError as e:
+                answers['copy'] = _get_status(e.response)
+
+        def deletes():
+            barrier.wait()
+            time.sleep(max(0, after))
+            try:
+                answers['delete'] = client.delete_object(Bucket=bucket_name, Key=key, VersionId='null')['ResponseMetadata']['HTTPStatusCode']
+            except ClientError as e:
+                answers['delete'] = _get_status(e.response)
+
+        threads = [threading.Thread(target=t) for t in (copies, deletes)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert answers['copy'] in (200, 400, 404, 409, 503)
+        if answers['delete'] != 204:
+            continue
+        listed = client.list_object_versions(Bucket=bucket_name, Prefix=key).get('Versions', [])
+        if [v for v in listed if v['Key'] == key]:
+            kept.append((key, answers, 'listed'))
+        for read in ({}, {'VersionId': 'null'}):
+            try:
+                client.head_object(Bucket=bucket_name, Key=key, **read)
+                kept.append((key, answers, read))
+            except ClientError as e:
+                assert _get_status(e.response) in (404, 405)
+    # RGW leaves some in no list, which would hold up the bucket's deletion.
+    for key in ['key%d' % i for i in range(rounds)] if kept else []:
+        client.put_object(Bucket=bucket_name, Key=key, Body='listed again')
+        client.delete_object(Bucket=bucket_name, Key=key, VersionId='null')
+    assert kept == []
 
 @pytest.mark.fails_on_dbstore
 def test_object_copy_diff_bucket():
