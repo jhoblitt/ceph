@@ -29901,3 +29901,34 @@ def test_bucket_policy_deny_date_greater_than_lower_case_z():
                                        conditions={"DateGreaterThan": {"aws:CurrentTime": when.strftime('%Y-%m-%dT%H:%M:%Sz')}})
     client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
     assert _get_body(client.get_object(Bucket=bucket_name, Key='foo')) == 'bar'
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_rgw
+def test_restrict_public_anonymous_user_principal():
+    # A grant to an account lets its administrator grant its users, and grants
+    # none of them by itself, so one to arn:aws:iam:::root serves no
+    # unauthenticated request. RGW serves it.
+    # One to the user that unauthenticated requests run as does serve them, until
+    # RestrictPublicBuckets refuses what a public policy grants.
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    unauthenticated_client = get_unauthenticated_client()
+
+    policy_document = make_json_policy("s3:GetObject", resource, principal={"AWS": "arn:aws:iam:::root"})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+    check_access_denied(unauthenticated_client.get_object, Bucket=bucket_name, Key='foo')
+
+    policy_document = make_json_policy("s3:GetObject", resource, principal={"AWS": "arn:aws:iam:::user/anonymous"})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+    assert _get_body(unauthenticated_client.get_object(Bucket=bucket_name, Key='foo')) == 'bar'
+
+    access_conf = {'BlockPublicAcls': False,
+                   'IgnorePublicAcls': False,
+                   'BlockPublicPolicy': False,
+                   'RestrictPublicBuckets': True}
+    client.put_public_access_block(Bucket=bucket_name, PublicAccessBlockConfiguration=access_conf)
+    check_access_denied(unauthenticated_client.get_object, Bucket=bucket_name, Key='foo')
+    assert _get_body(client.get_object(Bucket=bucket_name, Key='foo')) == 'bar'
