@@ -29392,3 +29392,23 @@ def test_copy_object_dest_if_match_needs_get_object():
     allow(['src', 'dst'])
     alt_client.copy_object(Bucket=bucket_name, Key='dst', CopySource=copy_source, IfMatch=etag)
     assert 'new' == _get_body(client.get_object(Bucket=bucket_name, Key='dst'))
+
+
+@pytest.mark.conditional_write
+@pytest.mark.fails_on_dbstore
+@pytest.mark.fails_on_rgw
+def test_copy_object_dest_if_none_match_takes_star_only():
+    # AWS implements no other If-None-Match on the destination of a copy
+    bucket_name = get_new_bucket()
+    client = get_client()
+    copy_source = bucket_name + '/src'
+    src_etag = client.put_object(Bucket=bucket_name, Key='src', Body='new')['ETag']
+    etag = client.put_object(Bucket=bucket_name, Key='dst', Body='old')['ETag']
+
+    for condition in [etag, src_etag, src_etag + ', ' + etag]:
+        for key in ['dst', 'none']:
+            e = assert_raises(ClientError, client.copy_object, Bucket=bucket_name, Key=key, CopySource=copy_source, IfNoneMatch=condition)
+            assert (501, 'NotImplemented') == _get_status_and_error_code(e.response)
+    assert 'old' == _get_body(client.get_object(Bucket=bucket_name, Key='dst'))
+    e = assert_raises(ClientError, client.get_object, Bucket=bucket_name, Key='none')
+    assert (404, 'NoSuchKey') == _get_status_and_error_code(e.response)
